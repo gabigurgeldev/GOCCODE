@@ -395,6 +395,7 @@ export function AppInterface(props: {
         <ConnectionGate disableHealthCheck={props.disableHealthCheck}>
           <Dynamic
             component={props.router ?? Router}
+            base={import.meta.env.BASE_URL.replace(/\/$/, "") || undefined}
             root={(routerProps) => (
               <TabsProvider>
                 <ServerKey>
