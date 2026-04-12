@@ -1306,7 +1306,7 @@ test("OPENCODE_CONFIG_CONTENT overrides cost for configured model", async () => 
       directory: tmp.path,
       fn: async () => {
         const providers = await Provider.list()
-        const model = providers["fictional-provider"].models["fictional-model"]
+        const model = providers[ProviderID.make("fictional-provider")].models["fictional-model"]
         expect(model.cost.input).toBe(overrideCost.input)
         expect(model.cost.output).toBe(overrideCost.output)
         expect(model.cost.cache.read).toBe(overrideCost.cache_read)
