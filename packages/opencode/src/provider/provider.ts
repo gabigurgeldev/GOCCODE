@@ -19,6 +19,7 @@ import { zod } from "@/util/effect-zod"
 import { iife } from "@/util/iife"
 import { Global } from "../global"
 import path from "path"
+import { pathToFileURL } from "url"
 import { Effect, Layer, Context, Schema, Types } from "effect"
 import { EffectBridge } from "@/effect"
 import { InstanceState } from "@/effect"
@@ -401,6 +402,16 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         },
       }),
     openrouter: () =>
+      Effect.succeed({
+        autoload: false,
+        options: {
+          headers: {
+            "HTTP-Referer": "https://opencode.ai/",
+            "X-Title": "opencode",
+          },
+        },
+      }),
+    nvidia: () =>
       Effect.succeed({
         autoload: false,
         options: {
@@ -803,6 +814,72 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
           },
         },
       }),
+    maple: Effect.fnUntraced(function* (input: Info) {
+      const cfg = yield* dep.config()
+      const env = yield* dep.env()
+      const baseURL = cfg.provider?.["maple"]?.options?.baseURL ?? "http://127.0.0.1:8080/v1"
+
+      const auth = yield* dep.auth("maple")
+      const apiKey = auth?.type === "api" ? auth.key : env["MAPLE_API_KEY"]
+
+      if (!apiKey) return { autoload: false }
+
+      const models = yield* Effect.tryPromise({
+        try: async () => {
+          const response = await fetch(`${baseURL}/models`, {
+            headers: { Authorization: `Bearer ${apiKey}` },
+            signal: AbortSignal.timeout(5000),
+          })
+          if (!response.ok) {
+            log.warn("Failed to fetch Maple models", { status: response.status })
+            return []
+          }
+          const data = await response.json() as { data?: Array<{ id: string }> }
+          return data.data ?? []
+        },
+        catch: (e) => {
+          log.warn("Failed to connect to Maple proxy", { error: e })
+          return new Error(String(e))
+        },
+      }).pipe(Effect.orElseSucceed(() => [] as Array<{ id: string }>))
+
+      for (const model of models) {
+        input.models[model.id] = {
+          id: ModelID.make(model.id),
+          providerID: ProviderID.make("maple"),
+          name: model.id,
+          api: {
+            id: model.id,
+            url: baseURL,
+            npm: "@ai-sdk/openai-compatible",
+          },
+          status: "active",
+          headers: {},
+          options: {},
+          cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+          limit: { context: 128000, output: 8192 },
+          capabilities: {
+            temperature: true,
+            reasoning: false,
+            attachment: false,
+            toolcall: true,
+            input: { text: true, audio: false, image: false, video: false, pdf: false },
+            output: { text: true, audio: false, image: false, video: false, pdf: false },
+            interleaved: false,
+          },
+          release_date: "",
+          variants: {},
+        }
+      }
+
+      return {
+        autoload: Object.keys(input.models).length > 0,
+        options: {
+          baseURL,
+          apiKey,
+        },
+      }
+    }),
   }
 }
 
@@ -1080,6 +1157,16 @@ const layer: Layer.Layer<
           config: () => config.get(),
           env: () => env.all(),
           get: (key: string) => env.get(key),
+        }
+
+        // Add Maple AI provider (models are populated dynamically from the proxy)
+        database["maple"] = {
+          id: ProviderID.make("maple"),
+          name: "Maple AI",
+          source: "custom",
+          env: ["MAPLE_API_KEY"],
+          options: {},
+          models: {},
         }
 
         log.info("init")
@@ -1496,7 +1583,10 @@ const layer: Layer.Layer<
           installedPath = model.api.npm
         }
 
-        const mod = await import(installedPath)
+        // `installedPath` is a local entry path or an existing `file://` URL. Normalize
+        // only path inputs so Node on Windows accepts the dynamic import.
+        const importSpec = installedPath.startsWith("file://") ? installedPath : pathToFileURL(installedPath).href
+        const mod = await import(importSpec)
 
         const fn = mod[Object.keys(mod).find((key) => key.startsWith("create"))!]
         const loaded = fn({
