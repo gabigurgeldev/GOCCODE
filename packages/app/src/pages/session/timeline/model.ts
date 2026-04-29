@@ -5,12 +5,13 @@ import { useSDK } from "@/context/sdk"
 import { useServerSDK } from "@/context/server-sdk"
 import { useSync } from "@/context/sync"
 import { same } from "@/utils/same"
+import { selectVisibleMessages, type RevertBoundary } from "./revert"
 
 const emptyUserMessages: UserMessage[] = []
 
 export function createTimelineModel(input: {
   sessionID: Accessor<string | undefined>
-  revertMessageID: Accessor<string | undefined>
+  revert: Accessor<RevertBoundary | undefined>
 }) {
   const sdk = useSDK()
   const serverSDK = useServerSDK()
@@ -58,7 +59,7 @@ export function createTimelineModel(input: {
   const userMessages = createMemo(() => selectUserMessages(messages()), emptyUserMessages, { equals: same })
   const visibleUserMessages = createMemo(
     () => {
-      return selectVisibleUserMessages(userMessages(), input.revertMessageID())
+      return selectVisibleUserMessages(messages(), input.revert())
     },
     emptyUserMessages,
     { equals: same },
@@ -108,9 +109,8 @@ export function selectUserMessages(messages: Message[]) {
   return messages.filter((message): message is UserMessage => message.role === "user")
 }
 
-export function selectVisibleUserMessages(messages: UserMessage[], revertMessageID?: string) {
-  if (!revertMessageID) return messages
-  return messages.filter((message) => message.id < revertMessageID)
+export function selectVisibleUserMessages(messages: Message[], revert?: RevertBoundary) {
+  return selectUserMessages(selectVisibleMessages(messages, revert))
 }
 
 export async function loadOlderTimeline(input: {

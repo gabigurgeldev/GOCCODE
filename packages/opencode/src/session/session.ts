@@ -670,7 +670,11 @@ export const layer: Layer.Layer<
 
     const updateMessage = <T extends SessionV1.Info>(msg: T): Effect.Effect<T> =>
       Effect.gen(function* () {
-        yield* events.publish(SessionV1.Event.MessageUpdated, { sessionID: msg.sessionID, info: msg })
+        yield* events.publish(SessionV1.Event.MessageUpdated, {
+          sessionID: msg.sessionID,
+          info: msg,
+          cursor: MessageV2.cursor.encode({ id: msg.id, time: msg.time.created }),
+        })
         return msg
       }).pipe(Effect.withSpan("Session.updateMessage"))
 
@@ -855,7 +859,7 @@ export const layer: Layer.Layer<
     })
 
     const messages: Interface["messages"] = Effect.fn("Session.messages")(function* (input) {
-      if (input.limit) {
+      if (input.limit !== undefined) {
         return (yield* MessageV2.page({ sessionID: input.sessionID, limit: input.limit }).pipe(
           Effect.provideService(Database.Service, database),
         )).items
@@ -873,8 +877,8 @@ export const layer: Layer.Layer<
           const item = page.items[i]
           if (item) result.push(item)
         }
-        if (!page.more || !page.cursor) break
-        before = page.cursor
+        if (!page.before) break
+        before = page.before
       }
       return result.reverse()
     })
@@ -926,8 +930,8 @@ export const layer: Layer.Layer<
           const item = page.items[i]
           if (item && predicate(item)) return Option.some(item)
         }
-        if (!page.more || !page.cursor) break
-        before = page.cursor
+        if (!page.before) break
+        before = page.before
       }
       return Option.none<SessionV1.WithParts>()
     })
