@@ -81,6 +81,7 @@ import { DialogRetryAction } from "../../component/dialog-retry-action"
 import { getRevertDiffFiles } from "../../util/revert-diff"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useOpencodeKeymap } from "../../keymap"
 import { PathFormatterProvider, usePathFormatter } from "../../context/path-format"
+import { useUsageController } from "../../component/usage-controller"
 
 addDefaultParsers(parsers.parsers)
 
@@ -192,6 +193,7 @@ export function Session() {
   const { theme } = useTheme()
   const promptRef = usePromptRef()
   const session = createMemo(() => sync.session.get(route.sessionID))
+  const usageController = useUsageController(() => route.sessionID)
 
   createEffect(() => {
     const title = Locale.truncate(session()?.title ?? "", 50)
@@ -1316,6 +1318,7 @@ export function Session() {
                         toBottom()
                       }}
                       sessionID={route.sessionID}
+                      showUsage={usageController.show}
                       right={<pluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
                     />
                   </pluginRuntime.Slot>
