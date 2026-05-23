@@ -78,6 +78,7 @@ import {
 
 import type { EventSource } from "./context/sdk"
 import { DialogVariant } from "./component/dialog-variant"
+import { DialogAcpConfig } from "./component/dialog-acp-config"
 
 const appBindingCommands = [
   "command.palette.show",
@@ -103,6 +104,7 @@ const appBindingCommands = [
   "agent.cycle.reverse",
   "variant.cycle",
   "variant.list",
+  "acp.config",
   "provider.connect",
   "console.org.switch",
   "opencode.status",
@@ -603,6 +605,46 @@ function App(props: { onSnapshot?: () => Promise<string[]> }) {
         slashName: "variants",
         run: () => {
           dialog.replace(() => <DialogVariant />)
+        },
+      },
+      {
+        name: "acp.config",
+        title: "ACP options",
+        category: "Agent",
+        slashName: "acp-options",
+        hidden: local.agent.current()?.backend?.type !== "acp",
+        run: async () => {
+          if (route.data.type === "session") {
+            dialog.replace(() => <DialogAcpConfig />)
+            return
+          }
+          const agent = local.agent.current()
+          if (!agent || agent.backend?.type !== "acp") return
+          const selectedModel = local.model.current()
+          if (!selectedModel) {
+            toast.show({ message: "Connect a provider to use ACP options", variant: "warning" })
+            return
+          }
+          const res = await sdk.client.session.create({
+            agent: agent.name,
+            model: {
+              providerID: selectedModel.providerID,
+              id: selectedModel.modelID,
+              variant: local.model.variant.current(),
+            },
+          })
+          if (res.error || !res.data) {
+            toast.show({ message: "Failed to create session for ACP options", variant: "error" })
+            return
+          }
+          route.navigate({ type: "session", sessionID: res.data.id })
+          const url = new URL(`/session/${res.data.id}/acp/prepare`, sdk.url)
+          const prepareResponse = await sdk.fetch(url, { method: "POST" })
+          if (prepareResponse.ok) {
+            const state = await prepareResponse.json().catch(() => undefined)
+            if (state && typeof state === "object") sync.acp.update(state)
+          }
+          dialog.replace(() => <DialogAcpConfig />)
         },
       },
       {

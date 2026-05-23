@@ -34,6 +34,15 @@ import path from "path"
 import { useKV } from "./kv"
 import { aggregateFailures } from "./aggregate-failures"
 
+type AcpSessionState = {
+  configOptions?: any[]
+  modes?: any
+  models?: any
+  availableCommands?: any[]
+  usage?: any
+  info?: any
+}
+
 export const { use: useSync, provider: SyncProvider } = createSimpleContext({
   name: "Sync",
   init: () => {
@@ -76,6 +85,9 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
       mcp_resource: {
         [key: string]: McpResource
       }
+      acp: {
+        [sessionID: string]: AcpSessionState
+      }
       formatter: FormatterStatus[]
       vcs: VcsInfo | undefined
     }>({
@@ -103,6 +115,7 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
       lsp: [],
       mcp: {},
       mcp_resource: {},
+      acp: {},
       formatter: [],
       vcs: undefined,
     })
@@ -131,6 +144,12 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
     }
 
     event.subscribe((event, { workspace }) => {
+      const anyEvent = event as any
+      if (anyEvent.type === "acp.session.updated") {
+        const state = anyEvent.properties as AcpSessionState & { sessionID: string }
+        result.acp.update(state)
+        return
+      }
       switch (event.type) {
         case "server.instance.disposed":
           void bootstrap()
@@ -542,6 +561,31 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
             }),
           )
           fullSyncedSessions.add(sessionID)
+        },
+      },
+      acp: {
+        update(state: AcpSessionState & { sessionID: string }) {
+          const sessionID = state.sessionID
+          if (!store.acp[sessionID]) {
+            setStore("acp", sessionID, {
+              configOptions: state.configOptions,
+              modes: state.modes,
+              models: state.models,
+              availableCommands: state.availableCommands,
+              usage: state.usage,
+              info: state.info,
+            })
+            return
+          }
+          batch(() => {
+            if (state.configOptions !== undefined) setStore("acp", sessionID, "configOptions", state.configOptions)
+            if (state.modes !== undefined) setStore("acp", sessionID, "modes", state.modes)
+            if (state.models !== undefined) setStore("acp", sessionID, "models", state.models)
+            if (state.availableCommands !== undefined)
+              setStore("acp", sessionID, "availableCommands", state.availableCommands)
+            if (state.usage !== undefined) setStore("acp", sessionID, "usage", state.usage)
+            if (state.info !== undefined) setStore("acp", sessionID, "info", state.info)
+          })
         },
       },
       bootstrap,
