@@ -39,6 +39,7 @@ import { Heap } from "./cli/heap"
 import { drizzle } from "drizzle-orm/bun-sqlite"
 import { ensureProcessMetadata } from "@opencode-ai/core/util/opencode-process"
 import { isRecord } from "@/util/record"
+import { AppRuntime } from "@/effect/app-runtime"
 
 const processMetadata = ensureProcessMetadata("main")
 
@@ -244,6 +245,9 @@ try {
   }
   process.exitCode = 1
 } finally {
+  // Dispose the runtime to flush pending telemetry (e.g. OTel BatchSpanProcessor)
+  // and tear down managed resources before exiting.
+  await AppRuntime.dispose().catch(() => {})
   // Some subprocesses don't react properly to SIGTERM and similar signals.
   // Most notably, some docker-container-based MCP servers don't handle such signals unless
   // run using `docker run --init`.
