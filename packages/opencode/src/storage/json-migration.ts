@@ -45,7 +45,13 @@ export async function run(db: SQLiteBunDatabase<any, any> | NodeSQLiteDatabase<a
   // const db = drizzle({ client: sqlite })
 
   // Optimize SQLite for bulk inserts
-  db.run("PRAGMA journal_mode = WAL")
+  try {
+    db.run("PRAGMA journal_mode = WAL")
+  } catch (cause) {
+    // WAL can fail on network mounts or WSL filesystems where it is unsupported.
+    log.warn("falling back to DELETE journal mode", { cause })
+    db.run("PRAGMA journal_mode = DELETE")
+  }
   db.run("PRAGMA synchronous = OFF")
   db.run("PRAGMA cache_size = 10000")
   db.run("PRAGMA temp_store = MEMORY")
