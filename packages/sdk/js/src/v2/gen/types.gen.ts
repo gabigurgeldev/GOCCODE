@@ -1890,10 +1890,15 @@ export type Config = {
   enterprise?: {
     url?: string
   }
-  tool_output?: {
-    max_lines?: number
-    max_bytes?: number
-  }
+  /**
+   * Configure tool output truncation. When output exceeds either limit, the full text is written to the truncation directory and a preview is returned.
+   */
+  tool_output?:
+    | false
+    | {
+        max_lines?: number
+        max_bytes?: number
+      }
   compaction?: {
     auto?: boolean
     prune?: boolean
