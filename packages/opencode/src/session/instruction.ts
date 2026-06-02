@@ -74,16 +74,21 @@ export const layer: Layer.Layer<
       ),
     )
 
-    const relative = Effect.fnUntraced(function* (instruction: string) {
+    const relative = Effect.fnUntraced(function* (instruction: string, origin?: Config.InstructionOrigin) {
       const ctx = yield* InstanceState.context
       if (!Flag.OPENCODE_DISABLE_PROJECT_CONFIG) {
         return yield* fs
           .globUp(instruction, ctx.directory, ctx.worktree)
           .pipe(Effect.catch(() => Effect.succeed([] as string[])))
       }
-      return yield* fs
-        .globUp(instruction, global.config, global.config)
-        .pipe(Effect.catch(() => Effect.succeed([] as string[])))
+      const src = origin?.source
+      const [base, stop] = (() => {
+        if (src === "OPENCODE_CONFIG_CONTENT") return [ctx.directory, ctx.worktree] as const
+        if (!src || src.startsWith("http://") || src.startsWith("https://")) return [global.config, global.config] as const
+        if (path.resolve(src) === path.resolve(global.config)) return [global.config, global.config] as const
+        return [path.dirname(path.resolve(src)), ctx.worktree] as const
+      })()
+      return yield* fs.globUp(instruction, base, stop).pipe(Effect.catch(() => Effect.succeed([] as string[])))
     })
 
     const read = Effect.fnUntraced(function* (filepath: string) {
@@ -134,6 +139,7 @@ export const layer: Layer.Layer<
         for (const raw of config.instructions) {
           if (raw.startsWith("https://") || raw.startsWith("http://")) continue
           const instruction = raw.startsWith("~/") ? path.join(global.home, raw.slice(2)) : raw
+          const origin = config.instruction_origins?.find((item) => item.spec === raw)
           const matches = yield* (
             path.isAbsolute(instruction)
               ? fs.glob(path.basename(instruction), {
@@ -141,7 +147,7 @@ export const layer: Layer.Layer<
                   absolute: true,
                   include: "file",
                 })
-              : relative(instruction)
+              : relative(instruction, origin)
           ).pipe(Effect.catch(() => Effect.succeed([] as string[])))
           matches.forEach((item) => paths.add(path.resolve(item)))
         }

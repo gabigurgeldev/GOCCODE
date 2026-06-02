@@ -316,6 +316,13 @@ export type Info = DeepMutable<Schema.Schema.Type<typeof Info>> & {
   // plugin_origins is derived state, not a persisted config field. It keeps each winning plugin spec together
   // with the file and scope it came from so later runtime code can make location-sensitive decisions.
   plugin_origins?: ConfigPlugin.Origin[]
+  instruction_origins?: InstructionOrigin[]
+}
+
+export type InstructionOrigin = {
+  spec: string
+  source: string
+  scope: ConfigPlugin.Scope
 }
 
 type State = {
@@ -365,7 +372,7 @@ function patchJsonc(input: string, patch: unknown, path: string[] = []): string 
 }
 
 function writable(info: Info) {
-  const { plugin_origins: _plugin_origins, ...next } = info
+  const { plugin_origins: _plugin_origins, instruction_origins: _instruction_origins, ...next } = info
   return next
 }
 
@@ -548,9 +555,33 @@ export const layer = Layer.effect(
           result.plugin_origins = plugins
         })
 
+        const mergeInstructionOrigins = Effect.fnUntraced(function* (
+          source: string,
+          list: string[] | undefined,
+          kind?: ConfigPlugin.Scope,
+        ) {
+          if (!list?.length) return
+          const hit = kind ?? (yield* pluginScopeForSource(source))
+          const merged = [...(result.instruction_origins ?? []), ...list.map((spec) => ({ spec, source, scope: hit }))]
+          const seen = new Set<string>()
+          result.instruction_origins = merged
+            .toReversed()
+            .filter((item) => {
+              if (seen.has(item.spec)) return false
+              seen.add(item.spec)
+              return true
+            })
+            .toReversed()
+        })
+
         const merge = (source: string, next: Info, kind?: ConfigPlugin.Scope) => {
           result = mergeConfigConcatArrays(result, next)
-          return mergePluginOrigins(source, next.plugin, kind)
+          return Effect.all(
+            [mergePluginOrigins(source, next.plugin, kind), mergeInstructionOrigins(source, next.instructions, kind)],
+            {
+              discard: true,
+            },
+          )
         }
 
         for (const [key, value] of Object.entries(auth)) {
@@ -727,12 +758,13 @@ export const layer = Layer.effect(
         // macOS managed preferences (.mobileconfig deployed via MDM) override everything
         const managed = yield* Effect.promise(() => ConfigManaged.readManagedPreferences())
         if (managed) {
-          result = mergeConfigConcatArrays(
-            result,
+          yield* merge(
+            managed.source,
             yield* loadConfig(managed.text, {
               dir: path.dirname(managed.source),
               source: managed.source,
             }),
+            "global",
           )
         }
 
