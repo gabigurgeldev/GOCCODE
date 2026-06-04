@@ -5,7 +5,7 @@ import * as Observability from "@opencode-ai/core/effect/observability"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Database } from "@opencode-ai/core/database/database"
 import { Auth } from "@/auth"
-import { Account } from "@/account/account"
+import { AccountV2 } from "@opencode-ai/core/account"
 import { Config } from "@/config/config"
 import { Git } from "@/git"
 import { Ripgrep } from "@opencode-ai/core/filesystem/ripgrep"
@@ -58,7 +58,7 @@ export const AppLayer = Layer.mergeAll(
   FSUtil.defaultLayer,
   Database.defaultLayer,
   Auth.defaultLayer,
-  Account.defaultLayer,
+  AccountV2.defaultLayer,
   Config.defaultLayer,
   Git.defaultLayer,
   Ripgrep.defaultLayer,
