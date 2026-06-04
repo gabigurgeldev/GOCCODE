@@ -29,6 +29,11 @@ import {
   SESSION_TABS_REMOVED_EVENT,
   type SessionTabsRemovedDetail,
 } from "@/components/titlebar-session-events"
+import {
+  createSessionTabResolver,
+  getRootSession,
+  removeUnavailableSessionTabs,
+} from "@/components/titlebar-session-tabs"
 
 type TauriDesktopWindow = {
   startDragging?: () => Promise<void>
@@ -254,18 +259,29 @@ export function Titlebar(props: { update?: TitlebarUpdate }) {
             }
 
             type Tab = { dir: string; sessionId: string; href: string }
+            const routeTabs = new Map<string, string>()
+            const clearRoutesForTab = (href: string) => {
+              for (const [route, tab] of routeTabs) {
+                if (tab === href) routeTabs.delete(route)
+              }
+            }
+            const tabForSession = (b64Dir: string, sessionId: string) => {
+              const dir = decodeDirectory(b64Dir)
+              if (!dir) return
+              const [store] = serverSync.peek(dir, { bootstrap: false })
+              const session = getRootSession(sessionId, (id) => store.session.find((session) => session.id === id))
+              if (!session) return
+              const href = makeSessionHref(b64Dir, session.id)
+              routeTabs.set(makeSessionHref(b64Dir, sessionId), href)
+              return { dir, sessionId: session.id, href }
+            }
 
             const [tabsStore, tabsStoreActions] = iife(() => {
               const [store, setStore] = createStore<Tab[]>(
                 iife(() => {
                   if (!params.dir || !params.id) return []
-                  return [
-                    {
-                      dir: decodeDirectory(params.dir) ?? "",
-                      sessionId: params.id,
-                      href: makeSessionHref(params.dir, params.id),
-                    },
-                  ]
+                  const tab = tabForSession(params.dir, params.id)
+                  return tab ? [tab] : []
                 }),
               )
 
@@ -285,6 +301,7 @@ export function Titlebar(props: { update?: TitlebarUpdate }) {
                       produce((tabs) => {
                         const index = tabs.findIndex((t) => t.href === href)
                         if (index === -1) return
+                        clearRoutesForTab(href)
                         tabs.splice(index, 1)
                         const nextTab = tabs[index] ?? tabs[tabs.length - 1]
                         if (nextTab) navigate(nextTab.href)
@@ -297,26 +314,24 @@ export function Titlebar(props: { update?: TitlebarUpdate }) {
                   void startTransition(() => {
                     setStore(
                       produce((tabs) => {
-                        const sessionIDs = new Set(input.sessionIDs)
-                        const currentHref = params.dir && params.id ? makeSessionHref(params.dir, params.id) : undefined
-                        const currentIndex = currentHref ? tabs.findIndex((tab) => tab.href === currentHref) : -1
-                        const removedCurrent =
-                          currentIndex !== -1 &&
-                          tabs[currentIndex]?.dir === input.directory &&
-                          sessionIDs.has(tabs[currentIndex]?.sessionId ?? "")
-
-                        for (let i = tabs.length - 1; i >= 0; i--) {
-                          const tab = tabs[i]
-                          if (!tab) continue
-                          if (tab.dir !== input.directory) continue
-                          if (!sessionIDs.has(tab.sessionId)) continue
-                          tabs.splice(i, 1)
+                        const hrefs = new Set(tabs.map((tab) => tab.href))
+                        const next = removeUnavailableSessionTabs(
+                          tabs,
+                          input,
+                          params.dir && params.id
+                            ? {
+                                href:
+                                  currentSessionTab()?.href ??
+                                  routeTabs.get(makeSessionHref(params.dir, params.id)) ??
+                                  makeSessionHref(params.dir, params.id),
+                                sessionId: params.id,
+                              }
+                            : undefined,
+                        )
+                        for (const href of hrefs) {
+                          if (!tabs.some((tab) => tab.href === href)) clearRoutesForTab(href)
                         }
-
-                        if (!removedCurrent) return
-                        const nextTab = tabs[currentIndex] ?? tabs[tabs.length - 1]
-                        if (nextTab) navigate(nextTab.href)
-                        else navigate("/")
+                        if (next) navigate(next)
                       }),
                     )
                   })
@@ -336,11 +351,9 @@ export function Titlebar(props: { update?: TitlebarUpdate }) {
               const params = useParams()
               if (!(params.dir && params.id)) return
 
-              tabsStoreActions.addTab({
-                dir: decodeDirectory(params.dir) ?? "",
-                sessionId: params.id,
-                href: makeSessionHref(params.dir, params.id),
-              })
+              const tab = tabForSession(params.dir, params.id)
+              if (!tab) return
+              tabsStoreActions.addTab(tab)
             })
 
             const projects = createMemo(() => layout.projects.list())
@@ -350,8 +363,10 @@ export function Titlebar(props: { update?: TitlebarUpdate }) {
 
             const currentSessionTab = () => {
               if (!params.dir || !params.id) return
-              const href = makeSessionHref(params.dir, params.id)
-              return tabsStore.find((tab) => tab.href === href)
+              const tab = tabForSession(params.dir, params.id)
+              const href = tab?.href ?? routeTabs.get(makeSessionHref(params.dir, params.id))
+              if (!href) return
+              return tabsStore.find((item) => item.href === href)
             }
 
             const closeCurrentSessionTab = () => {
@@ -451,12 +466,11 @@ export function Titlebar(props: { update?: TitlebarUpdate }) {
                 () => tabsStore,
                 (tab) => {
                   const sync = serverSync.createDirSyncContext(tab.dir)
-                  const session = sync.session.get(tab.sessionId)
-                  return session ? { ...tab, info: session } : null
+                  return createSessionTabResolver(tab, sync.session.get)
                 },
               )
 
-              return () => base().flatMap((s) => (s ? [s] : []))
+              return () => base().flatMap((resolve) => resolve() ?? [])
             })
 
             return (
@@ -495,6 +509,7 @@ export function Titlebar(props: { update?: TitlebarUpdate }) {
                             project={projectForSession(tab.info, projects(), projectByID())}
                             directory={tab.dir}
                             sessionId={tab.info.id}
+                            active={tab.href === currentSessionTab()?.href}
                             onClose={() => tabsStoreActions.removeTab(tab.href)}
                           />
                         </>
@@ -750,11 +765,10 @@ function TabNavItem(props: {
   project?: LocalProject
   directory: string
   sessionId: string
+  active: boolean
   hideClose?: boolean
   onClose: () => void
 }) {
-  const match = useMatch(() => props.href)
-  const isActive = () => !!match()
   const closeTab = (event: MouseEvent) => {
     event.preventDefault()
     event.stopPropagation()
@@ -763,7 +777,7 @@ function TabNavItem(props: {
   return (
     <div
       class="group relative flex h-7 min-w-24 max-w-60 flex-row items-center gap-1.5 overflow-hidden whitespace-nowrap rounded-[6px] bg-[var(--tab-bg)] px-1.5 [--tab-bg:var(--v2-background-bg-deep)] hover:[--tab-bg:var(--v2-background-bg-layer-02)] data-[active='true']:[--tab-bg:var(--v2-background-bg-layer-02)]"
-      data-active={isActive()}
+      data-active={props.active}
       onMouseDown={(event) => {
         if (event.button !== 1) return
         closeTab(event)
