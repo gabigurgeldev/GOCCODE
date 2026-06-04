@@ -65,7 +65,7 @@ import { usePlatform } from "@/context/platform"
 import { useSettings } from "@/context/settings"
 import { useSDK } from "@/context/sdk"
 import { useSync } from "@/context/sync"
-import { notifySessionTabsRemoved } from "@/components/titlebar-session-events"
+import { loadedSessionTreeIDs } from "@/session/tree"
 import { messageAgentColor } from "@/utils/agent"
 import { sessionTitle } from "@/utils/session-title"
 import { makeTimer } from "@solid-primitives/timer"
@@ -850,21 +850,16 @@ export function MessageTimeline(props: {
     if (!session) return
 
     const sessions = sync.data.session ?? []
-    const index = sessions.findIndex((s) => s.id === sessionID)
-    const nextSession = index === -1 ? undefined : (sessions[index + 1] ?? sessions[index - 1])
+    const roots = sessions.filter((item) => !item.parentID)
+    const index = roots.findIndex((item) => item.id === sessionID)
+    const nextSession = index === -1 ? undefined : (roots[index + 1] ?? roots[index - 1])
+    const sessionIDs = [...loadedSessionTreeIDs(sessions, sessionID)]
 
     await sdk.client.session
       .update({ sessionID, time: { archived: Date.now() } })
       .then(() => {
-        sync.set(
-          produce((draft) => {
-            const index = draft.session.findIndex((s) => s.id === sessionID)
-            if (index !== -1) draft.session.splice(index, 1)
-          }),
-        )
-        sync.session.evict(sessionID)
         navigateAfterSessionRemoval(sessionID, session.parentID, nextSession?.id)
-        notifySessionTabsRemoved({ directory: sdk.directory, sessionIDs: [sessionID] })
+        sync.session.removeLoaded(session.id, sessionIDs)
       })
       .catch((err) => {
         showToast({
@@ -878,9 +873,10 @@ export function MessageTimeline(props: {
     const session = sync.session.get(sessionID)
     if (!session) return false
 
-    const sessions = (sync.data.session ?? []).filter((s) => !s.parentID && !s.time?.archived)
+    const sessions = (sync.data.session ?? []).filter((s) => !s.parentID && s.time?.archived === undefined)
     const index = sessions.findIndex((s) => s.id === sessionID)
     const nextSession = index === -1 ? undefined : (sessions[index + 1] ?? sessions[index - 1])
+    const sessionIDs = [...loadedSessionTreeIDs(sync.data.session, sessionID)]
 
     const result = await sdk.client.session
       .delete({ sessionID })
@@ -895,46 +891,8 @@ export function MessageTimeline(props: {
 
     if (!result) return false
 
-    const removed = new Set<string>([sessionID])
-    const byParent = new Map<string, string[]>()
-    for (const item of sync.data.session) {
-      const parentID = item.parentID
-      if (!parentID) continue
-      const existing = byParent.get(parentID)
-      if (existing) {
-        existing.push(item.id)
-        continue
-      }
-      byParent.set(parentID, [item.id])
-    }
-
-    const stack = [sessionID]
-    while (stack.length) {
-      const parentID = stack.pop()
-      if (!parentID) continue
-
-      const children = byParent.get(parentID)
-      if (!children) continue
-
-      for (const child of children) {
-        if (removed.has(child)) continue
-        removed.add(child)
-        stack.push(child)
-      }
-    }
-
     navigateAfterSessionRemoval(sessionID, session.parentID, nextSession?.id)
-
-    sync.set(
-      produce((draft) => {
-        draft.session = draft.session.filter((s) => !removed.has(s.id))
-      }),
-    )
-
-    for (const id of removed) {
-      sync.session.evict(id)
-    }
-    notifySessionTabsRemoved({ directory: sdk.directory, sessionIDs: [...removed] })
+    sync.session.removeLoaded(session.id, sessionIDs)
     return true
   }
 

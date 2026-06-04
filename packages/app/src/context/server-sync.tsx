@@ -27,10 +27,10 @@ import {
   loadProvidersQuery,
 } from "./global-sync/bootstrap"
 import { createChildStoreManager } from "./global-sync/child-store"
-import { applyDirectoryEvent, applyGlobalEvent, cleanupDroppedSessionCaches } from "./global-sync/event-reducer"
-import { clearSessionPrefetchDirectory } from "./global-sync/session-prefetch"
-import { estimateRootSessionTotal, loadRootSessionsWithFallback } from "./global-sync/session-load"
-import { trimSessions } from "./global-sync/session-trim"
+import { applyDirectoryEvent, applyGlobalEvent, cleanupDroppedSessionCaches, removeLoadedSessions } from "./global-sync/event-reducer"
+import { clearSessionPrefetch, clearSessionPrefetchDirectory } from "./global-sync/session/prefetch"
+import { estimateRootSessionTotal, loadRootSessionsWithFallback } from "./global-sync/session/load"
+import { trimSessions } from "./global-sync/session/trim"
 import type { ProjectMeta } from "./global-sync/types"
 import { SESSION_RECENT_LIMIT } from "./global-sync/types"
 import { formatServerError } from "@/utils/server-errors"
@@ -44,6 +44,7 @@ import { createRefCountMap } from "@/utils/refcount"
 import { useGlobal } from "./global"
 import { ServerConnection, useServer } from "./server"
 import { retry } from "@opencode-ai/core/util/retry"
+import { publishSessionTabsInvalidated } from "@/session/tabs/events"
 
 type GlobalStore = {
   ready: boolean
@@ -96,6 +97,7 @@ export function createServerSyncContext(_serverSDK?: ServerSDK) {
   const booting = new Map<string, Promise<void>>()
   const sessionLoads = new Map<string, Promise<void>>()
   const sessionMeta = new Map<string, { limit: number }>()
+  const sessionRev = new Map<string, number>()
 
   const sdkFor = (directory: string) => {
     const key = directoryKey(directory)
@@ -236,6 +238,7 @@ export function createServerSyncContext(_serverSDK?: ServerSDK) {
       const key = directoryKey(directory)
       queue.clear(key)
       sessionMeta.delete(key)
+      sessionRev.delete(key)
       sdkCache.delete(key)
       clearProviderRev(key)
       clearSessionPrefetchDirectory(key)
@@ -246,6 +249,24 @@ export function createServerSyncContext(_serverSDK?: ServerSDK) {
       provider: globalStore.provider,
     },
   })
+
+  const removedSessions = (directory: string, sessionIDs: string[]) => {
+    if (sessionIDs.length === 0) return
+    const key = directoryKey(directory)
+    const pending = sessionLoads.get(key)
+    for (const sessionID of sessionIDs) setSessionTodo(sessionID, undefined)
+    clearSessionPrefetch(directory, sessionIDs)
+    publishSessionTabsInvalidated({ directory, sessionIDs })
+    sessionMeta.delete(key)
+    sessionRev.set(key, (sessionRev.get(key) ?? 0) + 1)
+    void (pending ?? Promise.resolve()).finally(() => loadSessions(directory))
+  }
+
+  const removeSessions = (directory: string, sessionID: string, sessionIDs: string[]) => {
+    const [store, setStore] = children.peek(directory, { bootstrap: false })
+    if (!removeLoadedSessions({ store, setStore, sessionID, sessionIDs, setSessionTodo })) return
+    removedSessions(directory, sessionIDs)
+  }
 
   async function loadSessions(directory: string) {
     const key = directoryKey(directory)
@@ -269,6 +290,7 @@ export function createServerSyncContext(_serverSDK?: ServerSDK) {
     }
 
     const limit = Math.max(store.limit + SESSION_RECENT_LIMIT, SESSION_RECENT_LIMIT)
+    const rev = sessionRev.get(key) ?? 0
     const promise = queryClient
       .fetchQuery({
         ...queryOptionsApi.sessions(key),
@@ -277,14 +299,15 @@ export function createServerSyncContext(_serverSDK?: ServerSDK) {
             directory,
             limit,
             list: (query) => serverSDK.client.session.list(query),
-          })
+            })
             .then((x) => {
+              if ((sessionRev.get(key) ?? 0) !== rev) return
               const nonArchived = (x.data ?? [])
                 .filter((s) => !!s?.id)
-                .filter((s) => !s.time?.archived)
+                .filter((s) => s.time?.archived === undefined && !store.session_unavailable[s.id])
                 .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
               const limit = store.limit
-              const childSessions = store.session.filter((s) => !!s.parentID)
+              const childSessions = store.session.filter((s) => !!s.parentID && !store.session_unavailable[s.id])
               const sessions = trimSessions([...nonArchived, ...childSessions], {
                 limit,
                 permission: store.permission,
@@ -350,6 +373,7 @@ export function createServerSyncContext(_serverSDK?: ServerSDK) {
         setStore: child[1],
         vcsCache: cache,
         loadSessions,
+        onSessionsRemoved: (sessionIDs) => removedSessions(directory, sessionIDs),
         translate: language.t,
         queryClient,
       })
@@ -399,6 +423,7 @@ export function createServerSyncContext(_serverSDK?: ServerSDK) {
       setStore,
       push: queue.push,
       setSessionTodo,
+      onSessionsRemoved: (sessionIDs) => removedSessions(directory, sessionIDs),
       vcsCache: children.vcsCache.get(key),
       loadLsp: () => {
         void queryClient.fetchQuery(queryOptionsApi.lsp(key))
@@ -472,6 +497,9 @@ export function createServerSyncContext(_serverSDK?: ServerSDK) {
     project: projectApi,
     todo: {
       set: setSessionTodo,
+    },
+    session: {
+      removeLoaded: removeSessions,
     },
   }
 }

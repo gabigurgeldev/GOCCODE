@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import type { Message, Part, PermissionRequest, Project, QuestionRequest, Session } from "@opencode-ai/sdk/v2/client"
 import { createStore } from "solid-js/store"
 import type { State } from "./types"
-import { applyDirectoryEvent, applyGlobalEvent, cleanupDroppedSessionCaches } from "./event-reducer"
+import { applyDirectoryEvent, applyGlobalEvent, cleanupDroppedSessionCaches, removeLoadedSessions } from "./event-reducer"
 
 const rootSession = (input: { id: string; parentID?: string; archived?: number }) =>
   ({
@@ -70,6 +70,7 @@ const baseState = (input: Partial<State> = {}) =>
     path: { directory: "/tmp" } as State["path"],
     session: [],
     sessionTotal: 0,
+    session_unavailable: {},
     session_status: {},
     session_diff: {},
     todo: {},
@@ -200,6 +201,180 @@ describe("applyDirectoryEvent", () => {
     expect(store.permission.ses_1).toBeUndefined()
     expect(store.question.ses_1).toBeUndefined()
     expect(store.session_status.ses_1).toBeUndefined()
+  })
+
+  test("removes a loaded tree when a root is archived", () => {
+    const unavailable: unknown[] = []
+    const todos: string[] = []
+    const message = userMessage("msg_1", "child")
+    const [store, setStore] = createStore(
+      baseState({
+        session: [
+          rootSession({ id: "child", parentID: "root" }),
+          rootSession({ id: "other", parentID: "root" }),
+          rootSession({ id: "root" }),
+        ],
+        sessionTotal: 1,
+        message: { child: [message] },
+      }),
+    )
+
+    applyDirectoryEvent({
+      event: { type: "session.updated", properties: { info: rootSession({ id: "root", archived: 10 }) } },
+      store,
+      setStore,
+      push() {},
+      directory: "/tmp",
+      loadLsp() {},
+      onSessionsRemoved(sessionIDs) {
+        unavailable.push({ directory: "/tmp", sessionIDs })
+      },
+      setSessionTodo(sessionID, value) {
+        if (value === undefined) todos.push(sessionID)
+      },
+    })
+
+    expect(unavailable).toEqual([{ directory: "/tmp", sessionIDs: ["root", "child", "other"] }])
+    expect(store.session).toEqual([])
+    expect(store.message.child).toBeUndefined()
+    expect(store.session_unavailable).toEqual({ root: true, child: true, other: true })
+    expect(todos).toEqual(["root", "child", "other"])
+  })
+
+  test("ignores a delayed update for an unavailable session", () => {
+    const [store, setStore] = createStore(baseState({ session_unavailable: { root: true } }))
+
+    applyDirectoryEvent({
+      event: { type: "session.updated", properties: { info: rootSession({ id: "root" }) } },
+      store,
+      setStore,
+      push() {},
+      directory: "/tmp",
+      loadLsp() {},
+    })
+
+    expect(store.session).toEqual([])
+    expect(store.session_unavailable.root).toBe(true)
+  })
+
+  test("ignores delayed data events for an unavailable session", () => {
+    const todos: unknown[] = []
+    const [store, setStore] = createStore(baseState({ session_unavailable: { root: true } }))
+    const input = { store, setStore, push() {}, directory: "/tmp", loadLsp() {}, setSessionTodo: (...args: unknown[]) => todos.push(args) }
+
+    for (const event of [
+      { type: "session.created", properties: { info: rootSession({ id: "root" }) } },
+      { type: "session.updated", properties: { info: rootSession({ id: "root" }) } },
+      { type: "session.diff", properties: { sessionID: "root", diff: [] } },
+      { type: "todo.updated", properties: { sessionID: "root", todos: [{ id: "todo" }] } },
+      { type: "session.status", properties: { sessionID: "root", status: { type: "busy" } } },
+      { type: "message.updated", properties: { info: userMessage("msg", "root") } },
+      { type: "message.part.updated", properties: { part: textPart("part", "root", "msg") } },
+      { type: "permission.asked", properties: permissionRequest("permission", "root") },
+      { type: "question.asked", properties: questionRequest("question", "root") },
+    ]) {
+      applyDirectoryEvent({ ...input, event })
+    }
+
+    expect(store.session).toEqual([])
+    expect(store.session_diff.root).toBeUndefined()
+    expect(store.todo.root).toBeUndefined()
+    expect(store.session_status.root).toBeUndefined()
+    expect(store.message.root).toBeUndefined()
+    expect(store.part.msg).toBeUndefined()
+    expect(store.permission.root).toBeUndefined()
+    expect(store.question.root).toBeUndefined()
+    expect(todos).toEqual([])
+  })
+
+  test("ignores a delayed child update when its parent is unavailable", () => {
+    const [store, setStore] = createStore(baseState({ session_unavailable: { root: true } }))
+
+    applyDirectoryEvent({
+      event: { type: "session.updated", properties: { info: rootSession({ id: "child", parentID: "root" }) } },
+      store,
+      setStore,
+      push() {},
+      directory: "/tmp",
+      loadLsp() {},
+    })
+
+    expect(store.session).toEqual([])
+    expect(store.session_unavailable.child).toBe(true)
+  })
+
+  test("applies an archived root transition only once", () => {
+    const [store, setStore] = createStore(baseState({ session: [rootSession({ id: "root" })], sessionTotal: 1 }))
+    const event = { type: "session.updated", properties: { info: rootSession({ id: "root", archived: 10 }) } }
+    const input = { event, store, setStore, push() {}, directory: "/tmp", loadLsp() {} }
+
+    applyDirectoryEvent(input)
+    applyDirectoryEvent(input)
+
+    expect(store.sessionTotal).toBe(0)
+    expect(store.session_unavailable.root).toBe(true)
+  })
+
+  test("does not decrement a root twice when deletion follows archive", () => {
+    const [store, setStore] = createStore(baseState({ session: [rootSession({ id: "root" })], sessionTotal: 1 }))
+    const input = { store, setStore, push() {}, directory: "/tmp", loadLsp() {} }
+
+    applyDirectoryEvent({ ...input, event: { type: "session.updated", properties: { info: rootSession({ id: "root", archived: 10 }) } } })
+    applyDirectoryEvent({ ...input, event: { type: "session.deleted", properties: { info: rootSession({ id: "root" }) } } })
+
+    expect(store.sessionTotal).toBe(0)
+    expect(store.session_unavailable.root).toBe(true)
+  })
+
+  test("does not decrement totals for an archived root discovered outside the loaded list", () => {
+    const [store, setStore] = createStore(baseState({ session: [rootSession({ id: "other" })], sessionTotal: 1 }))
+
+    removeLoadedSessions({ store, setStore, sessionID: "archived", sessionIDs: ["archived"] })
+
+    expect(store.sessionTotal).toBe(1)
+    expect(store.session_unavailable.archived).toBe(true)
+  })
+
+  test("decrements totals for a remote root removal outside the loaded list", () => {
+    const [store, setStore] = createStore(baseState({ sessionTotal: 1 }))
+
+    applyDirectoryEvent({
+      event: { type: "session.deleted", properties: { info: rootSession({ id: "root" }) } },
+      store,
+      setStore,
+      push() {},
+      directory: "/tmp",
+      loadLsp() {},
+    })
+
+    expect(store.sessionTotal).toBe(0)
+  })
+
+  test("does not downgrade a deleted root when an archived event arrives late", () => {
+    const [store, setStore] = createStore(baseState({ session: [rootSession({ id: "root" })], sessionTotal: 1 }))
+    const input = { store, setStore, push() {}, directory: "/tmp", loadLsp() {} }
+
+    applyDirectoryEvent({ ...input, event: { type: "session.deleted", properties: { info: rootSession({ id: "root" }) } } })
+    applyDirectoryEvent({ ...input, event: { type: "session.updated", properties: { info: rootSession({ id: "root", archived: 10 }) } } })
+
+    expect(store.sessionTotal).toBe(0)
+    expect(store.session_unavailable.root).toBe(true)
+  })
+
+  test("treats archive timestamp zero as archived", () => {
+    const [store, setStore] = createStore(baseState({ session: [rootSession({ id: "root" })], sessionTotal: 1 }))
+
+    applyDirectoryEvent({
+      event: { type: "session.updated", properties: { info: rootSession({ id: "root", archived: 0 }) } },
+      store,
+      setStore,
+      push() {},
+      directory: "/tmp",
+      loadLsp() {},
+    })
+
+    expect(store.session).toEqual([])
+    expect(store.sessionTotal).toBe(0)
   })
 
   test("cleans session caches when deleted and decrements only root totals", () => {

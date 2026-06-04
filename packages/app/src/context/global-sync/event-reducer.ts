@@ -12,9 +12,10 @@ import type {
   Todo,
 } from "@opencode-ai/sdk/v2/client"
 import type { State, VcsCache } from "./types"
-import { trimSessions } from "./session-trim"
-import { dropSessionCaches } from "./session-cache"
+import { trimSessions } from "./session/trim"
+import { dropSessionCaches } from "./session/cache"
 import { diffs as list, message as clean } from "@/utils/diffs"
+import { loadedSessionTreeIDs } from "@/session/tree"
 
 const SKIP_PARTS = new Set(["patch", "step-start", "step-finish"])
 
@@ -43,20 +44,6 @@ export function applyGlobalEvent(input: {
   input.setGlobalProject(
     produce((draft) => {
       draft.splice(result.index, 0, properties)
-    }),
-  )
-}
-
-function cleanupSessionCaches(
-  setStore: SetStoreFunction<State>,
-  sessionID: string,
-  setSessionTodo?: (sessionID: string, todos: Todo[] | undefined) => void,
-) {
-  if (!sessionID) return
-  setSessionTodo?.(sessionID, undefined)
-  setStore(
-    produce((draft) => {
-      dropSessionCaches(draft, [sessionID])
     }),
   )
 }
@@ -90,6 +77,41 @@ export function cleanupDroppedSessionCaches(
   )
 }
 
+export function removeLoadedSessions(input: {
+  store: Store<State>
+  setStore: SetStoreFunction<State>
+  sessionID: string
+  sessionIDs: string[]
+  decrementTotal?: boolean
+  setSessionTodo?: (sessionID: string, todos: Todo[] | undefined) => void
+}) {
+  const ids = new Set(input.sessionIDs)
+  const unavailable = input.store.session_unavailable[input.sessionID]
+  const changed = [...ids].some((sessionID) => !input.store.session_unavailable[sessionID]) ||
+    input.store.session.some((session) => ids.has(session.id))
+  const counted = input.store.session.some((session) => session.id === input.sessionID && !session.parentID)
+  input.setStore(
+    "session",
+    produce((draft) => {
+      for (let index = draft.length - 1; index >= 0; index--) {
+        if (ids.has(draft[index]?.id ?? "")) draft.splice(index, 1)
+      }
+    }),
+  )
+  for (const sessionID of ids) input.setSessionTodo?.(sessionID, undefined)
+  cleanupDroppedSessionCaches(input.store, input.setStore, input.store.session)
+  input.setStore(
+    "session_unavailable",
+    produce((draft) => {
+      for (const sessionID of ids) draft[sessionID] = true
+    }),
+  )
+  if (!unavailable && (input.decrementTotal ?? counted)) {
+    input.setStore("sessionTotal", (value) => Math.max(0, value - 1))
+  }
+  return changed
+}
+
 export function applyDirectoryEvent(input: {
   event: { type: string; properties?: unknown }
   store: Store<State>
@@ -99,8 +121,11 @@ export function applyDirectoryEvent(input: {
   loadLsp: () => void
   vcsCache?: VcsCache
   setSessionTodo?: (sessionID: string, todos: Todo[] | undefined) => void
+  onSessionsRemoved?: (sessionIDs: string[]) => void
 }) {
   const event = input.event
+  const sessionID = sessionEventID(event)
+  if (sessionID && input.store.session_unavailable[sessionID]) return
   switch (event.type) {
     case "server.instance.disposed": {
       input.push(input.directory)
@@ -108,6 +133,13 @@ export function applyDirectoryEvent(input: {
     }
     case "session.created": {
       const info = (event.properties as { info: Session }).info
+      if (info.parentID && input.store.session_unavailable[info.parentID]) {
+        const sessionIDs = [...loadedSessionTreeIDs(input.store.session, info.id)]
+        if (removeLoadedSessions({ ...input, sessionID: info.id, sessionIDs })) {
+          input.onSessionsRemoved?.(sessionIDs)
+        }
+        break
+      }
       const result = Binary.search(input.store.session, info.id, (s) => s.id)
       if (result.found) {
         input.setStore("session", result.index, reconcile(info))
@@ -123,22 +155,20 @@ export function applyDirectoryEvent(input: {
     }
     case "session.updated": {
       const info = (event.properties as { info: Session }).info
-      const result = Binary.search(input.store.session, info.id, (s) => s.id)
-      if (info.time.archived) {
-        if (input.store.session[result.index]!.time.archived === info.time.archived) break
-        if (result.found) {
-          input.setStore(
-            "session",
-            produce((draft) => {
-              draft.splice(result.index, 1)
-            }),
-          )
-        }
-        cleanupSessionCaches(input.setStore, info.id, input.setSessionTodo)
-        if (info.parentID) break
-        input.setStore("sessionTotal", (value) => Math.max(0, value - 1))
+      if (info.time.archived !== undefined) {
+        const sessionIDs = [...loadedSessionTreeIDs(input.store.session, info.id)]
+        if (!removeLoadedSessions({ ...input, sessionID: info.id, sessionIDs, decrementTotal: !info.parentID })) break
+        input.onSessionsRemoved?.(sessionIDs)
         break
       }
+      if (info.parentID && input.store.session_unavailable[info.parentID]) {
+        const sessionIDs = [...loadedSessionTreeIDs(input.store.session, info.id)]
+        if (removeLoadedSessions({ ...input, sessionID: info.id, sessionIDs })) {
+          input.onSessionsRemoved?.(sessionIDs)
+        }
+        break
+      }
+      const result = Binary.search(input.store.session, info.id, (s) => s.id)
       if (result.found) {
         input.setStore("session", result.index, reconcile(info))
         break
@@ -152,18 +182,9 @@ export function applyDirectoryEvent(input: {
     }
     case "session.deleted": {
       const info = (event.properties as { info: Session }).info
-      const result = Binary.search(input.store.session, info.id, (s) => s.id)
-      if (result.found) {
-        input.setStore(
-          "session",
-          produce((draft) => {
-            draft.splice(result.index, 1)
-          }),
-        )
-      }
-      cleanupSessionCaches(input.setStore, info.id, input.setSessionTodo)
-      if (info.parentID) break
-      input.setStore("sessionTotal", (value) => Math.max(0, value - 1))
+      const sessionIDs = [...loadedSessionTreeIDs(input.store.session, info.id)]
+      if (!removeLoadedSessions({ ...input, sessionID: info.id, sessionIDs, decrementTotal: !info.parentID })) break
+      input.onSessionsRemoved?.(sessionIDs)
       break
     }
     case "session.diff": {
@@ -378,5 +399,17 @@ export function applyDirectoryEvent(input: {
       input.loadLsp()
       break
     }
+  }
+}
+
+function sessionEventID(event: { type: string; properties?: unknown }) {
+  if (!event.properties || typeof event.properties !== "object") return
+  if ("sessionID" in event.properties && typeof event.properties.sessionID === "string") return event.properties.sessionID
+  if ("info" in event.properties && event.properties.info && typeof event.properties.info === "object") {
+    if ("sessionID" in event.properties.info && typeof event.properties.info.sessionID === "string") return event.properties.info.sessionID
+    if (event.type.startsWith("session.") && "id" in event.properties.info && typeof event.properties.info.id === "string") return event.properties.info.id
+  }
+  if ("part" in event.properties && event.properties.part && typeof event.properties.part === "object") {
+    if ("sessionID" in event.properties.part && typeof event.properties.part.sessionID === "string") return event.properties.part.sessionID
   }
 }

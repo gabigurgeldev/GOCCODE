@@ -7,12 +7,16 @@ import {
   getSessionPrefetch,
   getSessionPrefetchPromise,
   setSessionPrefetch,
-} from "./global-sync/session-prefetch"
+} from "./global-sync/session/prefetch"
 import { createServerSyncContext } from "./server-sync"
 import type { Message, Part } from "@opencode-ai/sdk/v2/client"
-import { SESSION_CACHE_LIMIT, dropSessionCaches, pickSessionCacheEvictions } from "./global-sync/session-cache"
+import { SESSION_CACHE_LIMIT, dropSessionCaches, pickSessionCacheEvictions } from "./global-sync/session/cache"
 import { diffs as list, message as clean } from "@/utils/diffs"
 import { useServerSDK } from "./server-sdk"
+import { loadMissingSessionParents } from "./global-sync/session/parents"
+import { upsertSession } from "./global-sync/session/store"
+import { loadedSessionTreeIDs } from "@/session/tree"
+import { isServerNotFound } from "@/utils/server-errors"
 
 const SKIP_PARTS = new Set(["patch", "step-start", "step-finish"])
 
@@ -33,12 +37,6 @@ function runInflight(map: Map<string, Promise<void>>, key: string, task: () => P
 const keyFor = (directory: string, id: string) => `${directory}\n${id}`
 
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
-
-const isNotFound = (error: unknown) =>
-  error instanceof Error &&
-  typeof error.cause === "object" &&
-  error.cause !== null &&
-  (error.cause as { status?: unknown }).status === 404
 
 function merge<T extends { id: string }>(a: readonly T[], b: readonly T[]) {
   const map = new Map(a.map((item) => [item.id, item] as const))
@@ -294,6 +292,14 @@ export const createDirSyncContext = (directory: string, serverSync: ReturnType<t
     evict(directory, setStore, stale)
   }
 
+  const removeLoaded = (sessionID: string, sessionIDs: string[]) => {
+    for (const sessionID of sessionIDs) {
+      seenFor(directory).delete(sessionID)
+    }
+    serverSync.session.removeLoaded(directory, sessionID, sessionIDs)
+    clearMeta(directory, sessionIDs)
+  }
+
   const fetchMessages = async (input: { client: typeof client; sessionID: string; limit: number; before?: string }) => {
     const messages = await retry(() =>
       input.client.session.messages({ sessionID: input.sessionID, limit: input.limit, before: input.before }),
@@ -310,7 +316,9 @@ export const createDirSyncContext = (directory: string, serverSync: ReturnType<t
     }
   }
 
-  const tracked = (directory: string, sessionID: string) => seen.get(directory)?.has(sessionID) ?? false
+  const tracked = (directory: string, sessionID: string) =>
+    !serverSync.peek(directory, { bootstrap: false })[0].session_unavailable[sessionID] &&
+    (seen.get(directory)?.has(sessionID) ?? false)
 
   const loadMessages = async (input: {
     directory: string
@@ -354,7 +362,11 @@ export const createDirSyncContext = (directory: string, serverSync: ReturnType<t
         })
       })
       .catch((error) => {
-        if (isNotFound(error) && !tracked(input.directory, input.sessionID)) return
+        if (isServerNotFound(error)) {
+          const [store] = serverSync.peek(input.directory, { bootstrap: false })
+          removeLoaded(input.sessionID, [...loadedSessionTreeIDs(store.session, input.sessionID)])
+          return
+        }
         throw error
       })
       .finally(() => {
@@ -462,7 +474,43 @@ export const createDirSyncContext = (directory: string, serverSync: ReturnType<t
 
           const hasSession = Binary.search(store.session, sessionID, (s) => s.id).found
           const cached = store.message[sessionID] !== undefined && meta.limit[key] !== undefined
-          if (cached && hasSession && !opts?.force) return
+          const syncParents = async () => {
+            const session = getSession(sessionID)
+            if (!session) return
+            await loadMissingSessionParents({
+              session,
+              get: getSession,
+              available: (id) => !store.session_unavailable[id],
+              load: async (ancestorID) => {
+                const response = await retry(() => client.session.get({ sessionID: ancestorID })).catch((error) => {
+                  if (isServerNotFound(error)) {
+                    removeLoaded(ancestorID, [...loadedSessionTreeIDs(store.session, ancestorID)])
+                    return
+                  }
+                  throw error
+                })
+                if (!tracked(directory, sessionID)) return
+                const data = response?.data
+                if (!data || store.session_unavailable[ancestorID]) return
+                if (data.time.archived !== undefined) {
+                  removeLoaded(ancestorID, [...loadedSessionTreeIDs(store.session, ancestorID)])
+                  return
+                }
+                if (data.parentID && store.session_unavailable[data.parentID]) {
+                  removeLoaded(ancestorID, [...loadedSessionTreeIDs(store.session, ancestorID)])
+                  return
+                }
+                setStore(
+                  "session",
+                  produce((draft) => {
+                    upsertSession(draft, data)
+                  }),
+                )
+                return data
+              },
+            })
+          }
+          if (cached && hasSession && !opts?.force) return syncParents()
 
           const limit = meta.limit[key] ?? initialMessagePageSize
           const sessionReq =
@@ -472,21 +520,27 @@ export const createDirSyncContext = (directory: string, serverSync: ReturnType<t
                   .then((session) => {
                     if (!tracked(directory, sessionID)) return
                     const data = session.data
-                    if (!data) return
+                    if (!data || store.session_unavailable[sessionID]) return
+                    if (data.time.archived !== undefined) {
+                      removeLoaded(sessionID, [...loadedSessionTreeIDs(store.session, sessionID)])
+                      return
+                    }
+                    if (data.parentID && store.session_unavailable[data.parentID]) {
+                      removeLoaded(sessionID, [...loadedSessionTreeIDs(store.session, sessionID)])
+                      return
+                    }
                     setStore(
                       "session",
                       produce((draft) => {
-                        const match = Binary.search(draft, sessionID, (s) => s.id)
-                        if (match.found) {
-                          draft[match.index] = data
-                          return
-                        }
-                        draft.splice(match.index, 0, data)
+                        upsertSession(draft, data)
                       }),
                     )
                   })
                   .catch((error) => {
-                    if (isNotFound(error) && !tracked(directory, sessionID)) return
+                    if (isServerNotFound(error)) {
+                      removeLoaded(sessionID, [...loadedSessionTreeIDs(store.session, sessionID)])
+                      return
+                    }
                     throw error
                   })
 
@@ -502,6 +556,7 @@ export const createDirSyncContext = (directory: string, serverSync: ReturnType<t
                 })
 
           await Promise.all([sessionReq, messagesReq])
+          await syncParents()
         })
       },
       async diff(sessionID: string, opts?: { force?: boolean }) {
@@ -577,32 +632,8 @@ export const createDirSyncContext = (directory: string, serverSync: ReturnType<t
           })
         },
       },
-      evict(sessionID: string, _directory = directory) {
-        const [, setStore] = serverSync.child(_directory)
-        seenFor(_directory).delete(sessionID)
-        evict(_directory, setStore, [sessionID])
-      },
-      fetch: async (count = 10) => {
-        const [store, setStore] = serverSync.child(directory)
-        setStore("limit", (x) => x + count)
-        await client.session.list().then((x) => {
-          const sessions = (x.data ?? [])
-            .filter((s) => !!s?.id)
-            .sort((a, b) => cmp(a.id, b.id))
-            .slice(0, store.limit)
-          setStore("session", reconcile(sessions, { key: "id" }))
-        })
-      },
-      more: createMemo(() => current()[0].session.length >= current()[0].limit),
-      archive: async (sessionID: string) => {
-        const [, setStore] = serverSync.child(directory)
-        await client.session.update({ sessionID, time: { archived: Date.now() } })
-        setStore(
-          produce((draft) => {
-            const match = Binary.search(draft.session, sessionID, (s) => s.id)
-            if (match.found) draft.session.splice(match.index, 1)
-          }),
-        )
+      removeLoaded(sessionID: string, sessionIDs: string[]) {
+        removeLoaded(sessionID, sessionIDs)
       },
     },
     absolute,

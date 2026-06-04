@@ -38,7 +38,7 @@ import { toaster } from "@opencode-ai/ui/toast"
 import { setV2Toast, showToast, ToastRegion } from "@/utils/toast"
 import { useServerSDK } from "@/context/server-sdk"
 import { clearWorkspaceTerminals, getTerminalServerScope } from "@/context/terminal"
-import { dropSessionCaches, pickSessionCacheEvictions } from "@/context/global-sync/session-cache"
+import { dropSessionCaches, pickSessionCacheEvictions } from "@/context/global-sync/session/cache"
 import {
   clearSessionPrefetchInflight,
   clearSessionPrefetch,
@@ -47,10 +47,9 @@ import {
   runSessionPrefetch,
   setSessionPrefetch,
   shouldSkipSessionPrefetch,
-} from "@/context/global-sync/session-prefetch"
+} from "@/context/global-sync/session/prefetch"
 import { useNotification } from "@/context/notification"
 import { usePermission } from "@/context/permission"
-import { Binary } from "@opencode-ai/core/util/binary"
 import { retry } from "@opencode-ai/core/util/retry"
 import { playSoundById } from "@/utils/sound"
 import { createAim } from "@/utils/aim"
@@ -90,6 +89,8 @@ import {
 import { ProjectDragOverlay, SortableProject, type ProjectSidebarContext } from "./layout/sidebar-project"
 import { SidebarContent } from "./layout/sidebar-shell"
 import { runUpdateAndRestart } from "./layout/update"
+import { loadedSessionTreeIDs } from "@/session/tree"
+import { isServerNotFound } from "@/utils/server-errors"
 
 export default function Layout(props: ParentProps) {
   const [store, setStore, , ready] = persisted(
@@ -738,6 +739,7 @@ export default function Layout(props: ParentProps) {
 
   async function prefetchMessages(directory: string, sessionID: string, token: number) {
     const [store, setStore] = serverSync.child(directory, { bootstrap: false })
+    if (store.session_unavailable[sessionID]) return
 
     return runSessionPrefetch({
       directory,
@@ -747,6 +749,7 @@ export default function Layout(props: ParentProps) {
           .then((messages) => {
             if (prefetchToken.value !== token) return
             if (!isSessionPrefetchCurrent(directory, sessionID, rev)) return
+            if (store.session_unavailable[sessionID]) return
 
             const items = (messages.data ?? []).filter((x) => !!x?.info?.id)
             const next = items.map((x) => x.info).filter((m): m is Message => !!m?.id)
@@ -800,7 +803,12 @@ export default function Layout(props: ParentProps) {
 
             return meta
           })
-          .catch(() => undefined),
+          .catch((error) => {
+            if (isServerNotFound(error)) {
+              serverSync.session.removeLoaded(directory, sessionID, [...loadedSessionTreeIDs(store.session, sessionID)])
+            }
+            return undefined
+          }),
     })
   }
 
@@ -812,6 +820,10 @@ export default function Layout(props: ParentProps) {
     if (!sessionID) return
 
     q.pendingSet.delete(sessionID)
+    if (serverSync.child(directory, { bootstrap: false })[0].session_unavailable[sessionID]) {
+      pumpPrefetch(directory)
+      return
+    }
     q.inflight.add(sessionID)
     q.running += 1
 
@@ -829,6 +841,7 @@ export default function Layout(props: ParentProps) {
     if (!directory) return
 
     const [store] = serverSync.child(directory, { bootstrap: false })
+    if (store.session_unavailable[session.id]) return
     const cached = untrack(() => {
       const info = getSessionPrefetch(directory, session.id)
       return shouldSkipSessionPrefetch({
@@ -852,6 +865,9 @@ export default function Layout(props: ParentProps) {
     }
 
     const lru = lruFor(directory)
+    for (const id of lru) {
+      if (store.session_unavailable[id]) lru.delete(id)
+    }
     const known = lru.has(session.id)
     if (!known && lru.size >= PREFETCH_MAX_SESSIONS_PER_DIR && priority !== "high") return
 
@@ -971,29 +987,26 @@ export default function Layout(props: ParentProps) {
   }
 
   async function archiveSession(session: Session) {
-    const [store, setStore] = serverSync.child(session.directory)
+    const [store] = serverSync.child(session.directory)
     const sessions = store.session ?? []
-    const index = sessions.findIndex((s) => s.id === session.id)
-    const nextSession = sessions[index + 1] ?? sessions[index - 1]
+    const roots = sessions.filter((item) => !item.parentID)
+    const index = roots.findIndex((item) => item.id === session.id)
+    const nextSession = roots[index + 1] ?? roots[index - 1]
+    const sessionIDs = [...loadedSessionTreeIDs(sessions, session.id)]
 
     await serverSDK.client.session.update({
       directory: session.directory,
       sessionID: session.id,
       time: { archived: Date.now() },
     })
-    setStore(
-      produce((draft) => {
-        const match = Binary.search(draft.session, session.id, (s) => s.id)
-        if (match.found) draft.session.splice(match.index, 1)
-      }),
-    )
-    if (session.id === params.id) {
+    if (params.id && sessionIDs.includes(params.id)) {
       if (nextSession) {
         navigate(`/${params.dir}/session/${nextSession.id}`)
       } else {
         navigate(`/${params.dir}/session`)
       }
     }
+    serverSync.session.removeLoaded(session.directory, session.id, sessionIDs)
   }
 
   command.register("layout", () => {
