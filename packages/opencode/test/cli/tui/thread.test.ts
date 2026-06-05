@@ -75,7 +75,7 @@ describe("tui thread", () => {
 
   test("starts a local configured server when it is unreachable", async () => {
     const requests: URL[] = []
-    const spawns: { hostname: string; port: number }[] = []
+    const spawns: { hostname: string; port: number; shutdownAfterLastClient: boolean }[] = []
     let attempts = 0
     const result = await resolveAutoAttachTarget({
       url: "http://localhost:4096",
@@ -97,7 +97,7 @@ describe("tui thread", () => {
       "http://localhost:4096/global/health",
       "http://localhost:4096/global/health",
     ])
-    expect(spawns).toEqual([{ hostname: "localhost", port: 4096 }])
+    expect(spawns).toEqual([{ hostname: "localhost", port: 4096, shutdownAfterLastClient: true }])
   })
 
   test("reports unreachable remote servers instead of falling back", async () => {

@@ -25,7 +25,7 @@ type AutoAttachTarget =
   | { type: "embedded" }
   | { type: "fatal"; message: string }
 type AutoAttachFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
-type AutoAttachSpawn = (input: { hostname: string; port: number }) => Promise<void> | void
+type AutoAttachSpawn = (input: { hostname: string; port: number; shutdownAfterLastClient: boolean }) => Promise<void> | void
 
 const AUTO_ATTACH_HEALTH_PATH = "/global/health"
 const AUTO_ATTACH_TIMEOUT_MS = 1000
@@ -115,7 +115,7 @@ export async function resolveAutoAttachTarget(input: {
   if (!local) return { type: "fatal", message: "server.attach target is unreachable" }
 
   try {
-    await (input.spawn ?? spawnAutoAttachServer)(local)
+    await (input.spawn ?? spawnAutoAttachServer)({ ...local, shutdownAfterLastClient: true })
   } catch (error) {
     return { type: "fatal", message: `Failed to start server.attach target: ${errorMessage(error)}` }
   }
@@ -174,7 +174,7 @@ function localAutoAttachServer(base: URL) {
   return { hostname, port }
 }
 
-function spawnAutoAttachServer(input: { hostname: string; port: number }) {
+function spawnAutoAttachServer(input: { hostname: string; port: number; shutdownAfterLastClient: boolean }) {
   const compiled = path.basename(process.execPath).replace(/\.exe$/, "") !== "bun"
   Bun.spawn(
     [
@@ -185,6 +185,7 @@ function spawnAutoAttachServer(input: { hostname: string; port: number }) {
       input.hostname,
       "--port",
       String(input.port),
+      ...(input.shutdownAfterLastClient ? ["--shutdown-after-last-client"] : []),
     ],
     {
       stdin: "ignore",
@@ -419,4 +420,3 @@ export const TuiThreadCommand = cmd({
     process.exit(0)
   },
 })
-// scratch
