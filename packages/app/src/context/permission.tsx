@@ -2,15 +2,19 @@ import { createEffect, createMemo, onCleanup } from "solid-js"
 import { createStore, produce } from "solid-js/store"
 import { createSimpleContext } from "@opencode-ai/ui/context"
 import type { PermissionRequest } from "@opencode-ai/sdk/v2/client"
+import { queryOptions, useQueryClient } from "@tanstack/solid-query"
 import { Persist, persisted } from "@/utils/persist"
 import { useServerSDK } from "@/context/server-sdk"
 import { useServerSync } from "./server-sync"
+import { useServer } from "./server"
 import { useParams } from "@solidjs/router"
 import { decode64 } from "@/utils/base64"
 import {
   acceptKey,
   directoryAcceptKey,
   isDirectoryAutoAccepting,
+  isServerAutoAccepting,
+  serverAcceptKey,
   autoRespondsPermission,
 } from "./permission-auto-respond"
 
@@ -49,8 +53,10 @@ export const { use: usePermission, provider: PermissionProvider } = createSimple
   gate: false,
   init: () => {
     const params = useParams()
+    const server = useServer()
     const serverSDK = useServerSDK()
     const serverSync = useServerSync()
+    const queryClient = useQueryClient()
 
     const permissionsEnabled = createMemo(() => {
       const directory = decode64(params.dir)
@@ -141,17 +147,67 @@ export const { use: usePermission, provider: PermissionProvider } = createSimple
 
     function isAutoAccepting(sessionID: string, directory?: string) {
       const session = directory ? serverSync.child(directory, { bootstrap: false })[0].session : []
-      return autoRespondsPermission(store.autoAccept, session, { sessionID }, directory)
+      return autoRespondsPermission(store.autoAccept, session, { sessionID }, directory, server.key)
     }
 
     function isAutoAcceptingDirectory(directory: string) {
-      return isDirectoryAutoAccepting(store.autoAccept, directory)
+      return isDirectoryAutoAccepting(store.autoAccept, directory, server.key)
+    }
+
+    function isAutoAcceptingServer() {
+      return isServerAutoAccepting(store.autoAccept, server.key)
     }
 
     function shouldAutoRespond(permission: PermissionRequest, directory?: string) {
       const session = directory ? serverSync.child(directory, { bootstrap: false })[0].session : []
-      return autoRespondsPermission(store.autoAccept, session, permission, directory)
+      return autoRespondsPermission(store.autoAccept, session, permission, directory, server.key)
     }
+
+    function pendingPermissionsQuery(directory: string) {
+      return queryOptions({
+        queryKey: [server.key, directory, "permission"] as const,
+        queryFn: () => serverSDK.client.permission.list({ directory }).then((x) => x.data ?? []),
+      })
+    }
+
+    function autoRespondPending(directory: string, permissions: PermissionRequest[], enabled: () => boolean) {
+      if (!enabled()) return
+      for (const perm of permissions) {
+        if (!perm?.id) continue
+        if (!shouldAutoRespond(perm, directory)) continue
+        respondOnce(perm, directory)
+      }
+    }
+
+    function flushPending(directory: string, enabled: () => boolean) {
+      queryClient
+        .fetchQuery(pendingPermissionsQuery(directory))
+        .then((permissions) => autoRespondPending(directory, permissions, enabled))
+        .catch(() => undefined)
+    }
+
+    const serverDirectories = createMemo(() => {
+      const routeDirectory = decode64(params.dir)
+      const directories = [
+        ...server.projects.list().map((project) => project.worktree),
+        ...serverSync.data.project.flatMap((project) => [project.worktree, ...(project.sandboxes ?? [])]),
+      ]
+      return [...new Set(routeDirectory ? [routeDirectory, ...directories] : directories)]
+    })
+
+    function flushServer() {
+      for (const directory of serverDirectories()) {
+        const [childStore] = serverSync.child(directory)
+        if (childStore.status !== "complete") continue
+        flushPending(directory, isAutoAcceptingServer)
+      }
+    }
+
+    createEffect(() => {
+      if (!ready()) return
+      if (!isAutoAcceptingServer()) return
+      flushServer()
+    })
 
     function bumpEnableVersion(sessionID: string, directory?: string) {
       const key = acceptKey(sessionID, directory)
@@ -179,17 +235,7 @@ export const { use: usePermission, provider: PermissionProvider } = createSimple
         }),
       )
 
-      serverSDK.client.permission
-        .list({ directory })
-        .then((x) => {
-          if (!isAutoAcceptingDirectory(directory)) return
-          for (const perm of x.data ?? []) {
-            if (!perm?.id) continue
-            if (!shouldAutoRespond(perm, directory)) continue
-            respondOnce(perm, directory)
-          }
-        })
-        .catch(() => undefined)
+      flushPending(directory, () => isAutoAcceptingDirectory(directory))
     }
 
     function disableDirectory(directory: string) {
@@ -197,6 +243,23 @@ export const { use: usePermission, provider: PermissionProvider } = createSimple
       setStore(
         produce((draft) => {
           draft.autoAccept[key] = false
+        }),
+      )
+    }
+
+    function enableServer() {
+      setStore(
+        produce((draft) => {
+          draft.autoAccept[serverAcceptKey(server.key)] = true
+        }),
+      )
+      flushServer()
+    }
+
+    function disableServer() {
+      setStore(
+        produce((draft) => {
+          draft.autoAccept[serverAcceptKey(server.key)] = false
         }),
       )
     }
@@ -211,18 +274,10 @@ export const { use: usePermission, provider: PermissionProvider } = createSimple
         }),
       )
 
-      serverSDK.client.permission
-        .list({ directory })
-        .then((x) => {
-          if (enableVersion.get(key) !== version) return
-          if (!isAutoAccepting(sessionID, directory)) return
-          for (const perm of x.data ?? []) {
-            if (!perm?.id) continue
-            if (!shouldAutoRespond(perm, directory)) continue
-            respondOnce(perm, directory)
-          }
-        })
-        .catch(() => undefined)
+      flushPending(directory, () => {
+        if (enableVersion.get(key) !== version) return false
+        return isAutoAccepting(sessionID, directory)
+      })
     }
 
     function disable(sessionID: string, directory?: string) {
@@ -245,6 +300,7 @@ export const { use: usePermission, provider: PermissionProvider } = createSimple
       },
       isAutoAccepting,
       isAutoAcceptingDirectory,
+      isAutoAcceptingServer,
       toggleAutoAccept(sessionID: string, directory: string) {
         if (isAutoAccepting(sessionID, directory)) {
           disable(sessionID, directory)
@@ -259,6 +315,14 @@ export const { use: usePermission, provider: PermissionProvider } = createSimple
           return
         }
         enableDirectory(directory)
+      },
+      setAutoAcceptServer(value: boolean) {
+        if (isAutoAcceptingServer() === value) return
+        if (value) {
+          enableServer()
+          return
+        }
+        disableServer()
       },
       enableAutoAccept(sessionID: string, directory: string) {
         if (isAutoAccepting(sessionID, directory)) return
