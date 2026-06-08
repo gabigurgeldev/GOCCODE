@@ -57,6 +57,40 @@ function testLayer(
 }
 
 describe("installation", () => {
+  describe("method", () => {
+    testEffect(testLayer(() => jsonResponse({}))).effect("detects winget installs from WinGet Links execPath", () =>
+      Effect.gen(function* () {
+        const original = process.execPath
+        Object.defineProperty(process, "execPath", {
+          value: "C:/Users/Admin/AppData/Local/Microsoft/WinGet/Links/opencode.exe",
+        })
+        const result = yield* Installation.Service.use((svc) => svc.method()).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              Object.defineProperty(process, "execPath", { value: original })
+            }),
+          ),
+        )
+        expect(result).toBe("winget")
+      }),
+    )
+
+    testEffect(
+      testLayer(
+        () => jsonResponse({}),
+        (cmd, args) => {
+          if (cmd === "winget" && args.join(" ") === "list --id SST.opencode --exact") return "SST.opencode 1.2.3"
+          return ""
+        },
+      ),
+    ).effect("detects winget installs from package list", () =>
+      Effect.gen(function* () {
+        const result = yield* Installation.Service.use((svc) => svc.method())
+        expect(result).toBe("winget")
+      }),
+    )
+  })
+
   describe("latest", () => {
     testEffect(testLayer(() => jsonResponse({ tag_name: "v1.2.3" }))).effect(
       "reads release version from GitHub releases",
@@ -172,6 +206,24 @@ describe("installation", () => {
   })
 
   describe("upgrade", () => {
+    const commands: string[] = []
+    testEffect(
+      testLayer(
+        () => jsonResponse({}),
+        (cmd, args) => {
+          commands.push([cmd, ...args].join(" "))
+          return ""
+        },
+      ),
+    ).effect("runs winget upgrade by package id", () =>
+      Effect.gen(function* () {
+        yield* Installation.use.upgrade("winget", "9.9.9")
+        expect(commands).toContain(
+          "winget upgrade --id SST.opencode --exact --force --disable-interactivity --accept-package-agreements --accept-source-agreements",
+        )
+      }),
+    )
+
     testEffect(
       testLayer(
         () => jsonResponse({}),
