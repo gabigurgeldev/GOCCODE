@@ -31,6 +31,7 @@ export type FileDiff = typeof FileDiff.Type
 const log = Log.create({ service: "snapshot" })
 const prune = "7.days"
 const limit = 2 * 1024 * 1024
+const baseline = "refs/opencode/snapshot-index"
 const core = ["-c", "core.longpaths=true", "-c", "core.symlinks=true"]
 const cfg = ["-c", "core.autocrlf=false", ...core]
 const quote = [...cfg, "-c", "core.quotepath=false"]
@@ -129,7 +130,7 @@ export const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Serv
           return new Set(check.text.split("\0").filter(Boolean))
         })
 
-        const drop = Effect.fnUntraced(function* (files: string[]) {
+        const drop = Effect.fnUntraced(function* (files: string[], env?: Record<string, string>) {
           if (!files.length) return
           yield* git(
             [
@@ -138,17 +139,19 @@ export const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Serv
             ],
             {
               cwd: state.directory,
+              env,
               stdin: feed(files),
             },
           )
         })
 
-        const stage = Effect.fnUntraced(function* (files: string[]) {
+        const stage = Effect.fnUntraced(function* (files: string[], env?: Record<string, string>) {
           if (!files.length) return
           const result = yield* git(
             [...cfg, ...args(["add", "--all", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul"])],
             {
               cwd: state.directory,
+              env,
               stdin: feed(files),
             },
           )
@@ -192,15 +195,17 @@ export const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Serv
           yield* fs.writeFileString(target, text ? `${text}\n` : "").pipe(Effect.orDie)
         })
 
-        const add = Effect.fnUntraced(function* () {
+        const add = Effect.fnUntraced(function* (env?: Record<string, string>) {
           yield* sync()
           const [diff, other] = yield* Effect.all(
             [
               git([...quote, ...args(["diff-files", "--name-only", "-z", "--", "."])], {
                 cwd: state.directory,
+                env,
               }),
               git([...quote, ...args(["ls-files", "--others", "--exclude-standard", "-z", "--", "."])], {
                 cwd: state.directory,
+                env,
               }),
             ],
             { concurrency: 2 },
@@ -228,7 +233,7 @@ export const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Serv
           if (ignored.size > 0) {
             const ignoredFiles = Array.from(ignored)
             log.info("removing gitignored files from snapshot", { count: ignoredFiles.length })
-            yield* drop(ignoredFiles)
+            yield* drop(ignoredFiles, env)
           }
 
           const allow = all.filter((item) => !ignored.has(item))
@@ -254,8 +259,44 @@ export const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Serv
           const block = new Set(untracked.filter((item) => large.has(item)))
           yield* sync(Array.from(block))
           // Stage only the allowed candidate paths so snapshot updates stay scoped.
-          yield* stage(allow.filter((item) => !block.has(item)))
+          yield* stage(
+            allow.filter((item) => !block.has(item)),
+            env,
+          )
         })
+
+        const seed = Effect.fnUntraced(function* (previous: GitResult, env: Record<string, string>) {
+          if (previous.code === 0) {
+            return yield* git([...cfg, ...args(["read-tree", previous.text.trim()])], { cwd: state.directory, env })
+          }
+          const initialized = yield* git([...cfg, ...args(["read-tree", "--empty"])], { cwd: state.directory, env })
+          if (initialized.code !== 0) return initialized
+          if (!(yield* exists(path.join(state.gitdir, "index")))) return initialized
+          const legacy = yield* git([...quote, ...args(["ls-files", "--stage", "-z"])], { cwd: state.directory })
+          if (legacy.code !== 0) return legacy
+          return yield* git([...cfg, ...args(["update-index", "-z", "--index-info"])], {
+            cwd: state.directory,
+            env,
+            stdin: legacy.text,
+          })
+        })
+
+        const capture = Effect.fnUntraced(function* () {
+          const root = path.join(state.gitdir, "tmp")
+          yield* fs.ensureDir(root).pipe(Effect.orDie)
+          const dir = yield* fs.makeTempDirectoryScoped({ directory: root, prefix: "index-" }).pipe(Effect.orDie)
+          const env = { GIT_INDEX_FILE: path.join(dir, "index") }
+          const previous = yield* git(args(["rev-parse", "--verify", `${baseline}^{tree}`]), { cwd: state.directory })
+          const initialized = yield* seed(previous, env)
+          if (initialized.code !== 0) return yield* Effect.die(new Error(initialized.stderr))
+          yield* add(env)
+          const result = yield* git(args(["write-tree"]), { cwd: state.directory, env })
+          if (result.code !== 0) return yield* Effect.die(new Error(result.stderr))
+          const hash = result.text.trim()
+          const published = yield* git(args(["update-ref", baseline, hash]), { cwd: state.directory })
+          if (published.code !== 0) return yield* Effect.die(new Error(published.stderr))
+          return hash
+        }, Effect.scoped)
 
         const cleanup = Effect.fnUntraced(function* () {
           return yield* locked(
@@ -291,9 +332,7 @@ export const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Serv
                 yield* git(["--git-dir", state.gitdir, "config", "core.fsmonitor", "false"])
                 log.info("initialized")
               }
-              yield* add()
-              const result = yield* git(args(["write-tree"]), { cwd: state.directory })
-              const hash = result.text.trim()
+              const hash = yield* capture()
               log.info("tracking", { hash, cwd: state.directory, git: state.gitdir })
               return hash
             }),
@@ -303,9 +342,9 @@ export const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Serv
         const patch = Effect.fnUntraced(function* (hash: string) {
           return yield* locked(
             Effect.gen(function* () {
-              yield* add()
+              const current = yield* capture()
               const result = yield* git(
-                [...quote, ...args(["diff", "--cached", "--no-ext-diff", "--name-only", hash, "--", "."])],
+                [...quote, ...args(["diff", "--no-ext-diff", "--name-only", hash, current, "--", "."])],
                 {
                   cwd: state.directory,
                 },
@@ -477,8 +516,8 @@ export const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Serv
         const diff = Effect.fnUntraced(function* (hash: string) {
           return yield* locked(
             Effect.gen(function* () {
-              yield* add()
-              const result = yield* git([...quote, ...args(["diff", "--cached", "--no-ext-diff", hash, "--", "."])], {
+              const current = yield* capture()
+              const result = yield* git([...quote, ...args(["diff", "--no-ext-diff", hash, current, "--", "."])], {
                 cwd: state.worktree,
               })
               if (result.code !== 0) {

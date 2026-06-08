@@ -2,6 +2,8 @@ import { afterEach, expect } from "bun:test"
 import { $ } from "bun"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import { Global } from "@opencode-ai/core/global"
+import { Hash } from "@opencode-ai/core/util/hash"
 import fs from "fs/promises"
 import path from "path"
 import { Effect, Fiber, Layer } from "effect"
@@ -212,6 +214,25 @@ it.instance(
       expect((yield* snapshot.patch(before)).files).toEqual([])
       expect(yield* snapshot.diff(before)).toBe("")
       expect(yield* snapshot.track()).toBe(before)
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
+  "files captured while small remain tracked after growing past the size limit",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      yield* write(`${tmp.path}/growing.txt`, "small")
+      const tracked = yield* snapshot.track()
+      expect(tracked).toBeTruthy()
+      yield* write(`${tmp.path}/growing.txt`, new Uint8Array(2 * 1024 * 1024 + 1))
+
+      const after = yield* snapshot.track()
+      const diff = yield* snapshot.diffFull(tracked!, after!)
+
+      expect(after).not.toBe(before)
+      expect(diff.find((item) => item.file === "growing.txt")?.status).toBe("modified")
     }),
   ),
   { git: true },
@@ -675,6 +696,43 @@ it.instance(
     Effect.gen(function* () {
       expect(yield* snapshot.track()).toBe(before)
       expect(yield* snapshot.track()).toBe(before)
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
+  "stale shared index lock cannot block snapshot capture",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      const projects = yield* Effect.promise(() => fs.readdir(path.join(Global.Path.data, "snapshot")))
+      const gitdir = yield* Effect.promise(async () => {
+        for (const project of projects) {
+          const candidate = path.join(Global.Path.data, "snapshot", project, Hash.fast(tmp.path))
+          if (
+            await fs.stat(candidate).then(
+              () => true,
+              () => false,
+            )
+          )
+            return candidate
+        }
+        throw new Error("snapshot git directory not found")
+      })
+      yield* exec(tmp.path, ["git", "--git-dir", gitdir, "update-ref", "-d", "refs/opencode/snapshot-index"])
+      yield* exec(tmp.path, ["git", "--git-dir", gitdir, "--work-tree", tmp.path, "read-tree", before])
+      yield* write(path.join(gitdir, "index.lock"), "")
+      yield* write(`${tmp.path}/a.txt`, new Uint8Array(2 * 1024 * 1024 + 1))
+      yield* write(`${tmp.path}/new.txt`, "new content")
+
+      const after = yield* snapshot.track()
+      const diff = yield* snapshot.diffFull(before, after!)
+
+      expect(after).toBeTruthy()
+      expect(after).not.toBe(before)
+      expect(yield* snapshot.diff(before)).toContain("new.txt")
+      expect(diff.find((item) => item.file === "a.txt")?.status).toBe("modified")
+      expect(yield* Effect.promise(() => fs.readdir(path.join(gitdir, "tmp")))).toEqual([])
     }),
   ),
   { git: true },
