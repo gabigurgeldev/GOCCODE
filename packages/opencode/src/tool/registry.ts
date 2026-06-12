@@ -416,7 +416,9 @@ function isJsonSchemaObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-export const node = LayerNode.make(layer.pipe(Layer.provide(Ripgrep.defaultLayer)), [
+export const node = LayerNode.make(
+  layer.pipe(Layer.provide(Ripgrep.defaultLayer), Layer.provide(ReviewFs.defaultLayer)),
+  [
   Config.node,
   Plugin.node,
   Question.node,
@@ -436,6 +438,7 @@ export const node = LayerNode.make(layer.pipe(Layer.provide(Ripgrep.defaultLayer
   Truncate.node,
   RuntimeFlags.node,
   Database.node,
-])
+  ],
+)
 
 export * as ToolRegistry from "./registry"
