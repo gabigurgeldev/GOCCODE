@@ -80,6 +80,9 @@ export type Event =
   | EventInterruptRequested
   | EventInterruptConsumed
   | EventInterruptTerminal
+  | EventMessagingSent
+  | EventMessagingReplied
+  | EventMessagingRejected
   | EventSessionStatus
   | EventSessionIdle
   | EventQuestionAsked
@@ -1545,6 +1548,32 @@ export type GlobalEvent = {
       }
     | {
         id: string
+        type: "messaging.sent"
+        properties: {
+          childSessionID: string
+          parentSessionID: string
+          body: string
+          expectReply: boolean
+        }
+      }
+    | {
+        id: string
+        type: "messaging.replied"
+        properties: {
+          childSessionID: string
+          parentSessionID: string
+          body: string
+        }
+      }
+    | {
+        id: string
+        type: "messaging.rejected"
+        properties: {
+          childSessionID: string
+        }
+      }
+    | {
+        id: string
         type: "session.status"
         properties: {
           sessionID: string
@@ -1728,6 +1757,7 @@ export type PermissionConfig =
       todowrite?: PermissionActionConfig
       question?: PermissionActionConfig
       interrupt?: PermissionActionConfig
+      message?: PermissionActionConfig
       webfetch?: PermissionActionConfig
       websearch?: PermissionActionConfig
       lsp?: PermissionRuleConfig
@@ -5074,6 +5104,35 @@ export type EventInterruptTerminal = {
   properties: {
     sessionID: string
     reason: string
+  }
+}
+
+export type EventMessagingSent = {
+  id: string
+  type: "messaging.sent"
+  properties: {
+    childSessionID: string
+    parentSessionID: string
+    body: string
+    expectReply: boolean
+  }
+}
+
+export type EventMessagingReplied = {
+  id: string
+  type: "messaging.replied"
+  properties: {
+    childSessionID: string
+    parentSessionID: string
+    body: string
+  }
+}
+
+export type EventMessagingRejected = {
+  id: string
+  type: "messaging.rejected"
+  properties: {
+    childSessionID: string
   }
 }
 
