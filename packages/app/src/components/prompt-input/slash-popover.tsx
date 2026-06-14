@@ -1,7 +1,8 @@
-import { Component, For, Match, Show, Switch } from "solid-js"
+import { Component, For, Match, Show, Switch, createMemo } from "solid-js"
 import { FileIcon } from "@opencode-ai/ui/file-icon"
 import { Icon } from "@opencode-ai/ui/icon"
 import { getDirectory, getFilename } from "@opencode-ai/core/util/path"
+import { getTopRecentSkills, recordSkillUsage } from "@opencode-ai/core/util/recent-skills"
 
 export type AtOption =
   | { type: "agent"; name: string; display: string }
@@ -34,6 +35,8 @@ type PromptPopoverProps = {
 }
 
 export const PromptPopover: Component<PromptPopoverProps> = (props) => {
+  const recentNames = createMemo(() => getTopRecentSkills(5))
+
   return (
     <Show when={props.popover}>
       <div
@@ -98,6 +101,48 @@ export const PromptPopover: Component<PromptPopoverProps> = (props) => {
               when={props.slashFlat.length > 0}
               fallback={<div class="text-text-weak px-2 py-1">{props.t("prompt.popover.emptyCommands")}</div>}
             >
+              <Show when={recentNames().length > 0}>
+                <div class="px-2 py-1 text-11-medium text-text-subtle uppercase tracking-wide">Recently Used</div>
+                <For each={recentNames()}>
+                  {(name) => {
+                    const cmd = props.slashFlat.find((c) => c.id === name)
+                    if (!cmd) return null
+                    return (
+                      <button
+                        data-slash-id={cmd.id}
+                        classList={{
+                          "w-full flex items-center justify-between gap-4 rounded-md px-2 py-1": true,
+                          "bg-surface-raised-base-hover": props.slashActive === cmd.id,
+                        }}
+                        onClick={() => {
+                          recordSkillUsage(cmd.id)
+                          props.onSlashSelect(cmd)
+                        }}
+                        onMouseEnter={() => props.setSlashActive(cmd.id)}
+                      >
+                        <div class="flex items-center gap-2 min-w-0">
+                          <span class="text-14-regular text-text-strong whitespace-nowrap">/{cmd.trigger}</span>
+                          <Show when={cmd.description}>
+                            <span class="text-14-regular text-text-weak truncate">{cmd.description}</span>
+                          </Show>
+                        </div>
+                        <div class="flex items-center gap-2 shrink-0">
+                          <Show when={cmd.type === "custom" && cmd.source !== "command"}>
+                            <span class="text-11-regular text-text-subtle px-1.5 py-0.5 bg-surface-base rounded">
+                              {cmd.source === "skill"
+                                ? props.t("prompt.slash.badge.skill")
+                                : cmd.source === "mcp"
+                                  ? props.t("prompt.slash.badge.mcp")
+                                  : props.t("prompt.slash.badge.custom")}
+                            </span>
+                          </Show>
+                        </div>
+                      </button>
+                    )
+                  }}
+                </For>
+                <div class="border-t border-border-base my-1" />
+              </Show>
               <For each={props.slashFlat}>
                 {(cmd) => (
                   <button
@@ -106,7 +151,10 @@ export const PromptPopover: Component<PromptPopoverProps> = (props) => {
                       "w-full flex items-center justify-between gap-4 rounded-md px-2 py-1": true,
                       "bg-surface-raised-base-hover": props.slashActive === cmd.id,
                     }}
-                    onClick={() => props.onSlashSelect(cmd)}
+                    onClick={() => {
+                      if (cmd.source === "skill") recordSkillUsage(cmd.id)
+                      props.onSlashSelect(cmd)
+                    }}
                     onMouseEnter={() => props.setSlashActive(cmd.id)}
                   >
                     <div class="flex items-center gap-2 min-w-0">
