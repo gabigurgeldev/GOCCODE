@@ -95,6 +95,9 @@ export function DialogSkill(props: DialogSkillProps) {
       options={options()}
       selectedIndex={selectedIndex()}
       onIndexChange={(index) => setSelectedIndex(index)}
+      footerHints={[
+        { title: "ctrl+o", label: "ctrl+o: expand", side: "right" },
+      ]}
     />
   )
 }
