@@ -22,6 +22,7 @@ import { disposeAllInstances } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
+import { Messaging } from "../../src/messaging"
 
 afterEach(async () => {
   await disposeAllInstances()
@@ -45,6 +46,7 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}) =>
     Truncate.defaultLayer,
     ToolRegistry.defaultLayer,
     Database.defaultLayer,
+    Messaging.defaultLayer,
     RuntimeFlags.layer(flags),
   ).pipe(Layer.provide(Ripgrep.defaultLayer))
 
