@@ -3,6 +3,7 @@ import { ServerScope } from "@/utils/server-scope"
 
 let getPromptSessionCacheKey: typeof import("./prompt").getPromptSessionCacheKey
 let isPromptSessionReady: typeof import("./prompt").isPromptSessionReady
+let createPromptReady: typeof import("./prompt").createPromptReady
 
 beforeAll(async () => {
   mock.module("@solidjs/router", () => ({
@@ -18,6 +19,7 @@ beforeAll(async () => {
   const mod = await import("./prompt")
   getPromptSessionCacheKey = mod.getPromptSessionCacheKey
   isPromptSessionReady = mod.isPromptSessionReady
+  createPromptReady = mod.createPromptReady
 })
 
 describe("getPromptSessionCacheKey", () => {
@@ -45,5 +47,22 @@ describe("isPromptSessionReady", () => {
   test("returns the readiness accessor value instead of the accessor function", () => {
     expect(isPromptSessionReady({ ready: () => false })).toBe(false)
     expect(isPromptSessionReady({ ready: () => true })).toBe(true)
+  })
+})
+
+describe("createPromptReady", () => {
+  test("exposes a lazy promise property without reading the session during construction", () => {
+    let calls = 0
+    const promise = Promise.resolve(true)
+    const ready = createPromptReady(() => {
+      calls++
+      return { ready: Object.assign(() => true, { promise }) }
+    })
+
+    expect(calls).toBe(0)
+    expect(ready()).toBe(true)
+    expect(calls).toBe(1)
+    expect(ready.promise).toBe(promise)
+    expect(calls).toBe(2)
   })
 })

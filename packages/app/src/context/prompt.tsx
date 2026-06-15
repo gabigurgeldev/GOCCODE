@@ -168,12 +168,25 @@ type PromptCacheEntry = {
   dispose: VoidFunction
 }
 
+type PromptReady = (() => boolean) & { promise: Promise<unknown> | undefined }
+
 export const getPromptSessionCacheKey = (serverScope: ServerScope, scope: Scope) => {
   if ("draftID" in scope) return `draft:${scope.draftID}`
   return ScopedKey.from(serverScope, scope.dir, scope.id ?? WORKSPACE_KEY)
 }
 
 export const isPromptSessionReady = (session: { ready: () => boolean }) => session.ready()
+
+export function createPromptReady(input: () => { ready: PromptReady }): PromptReady {
+  const ready = (() => isPromptSessionReady(input())) as PromptReady
+  Object.defineProperty(ready, "promise", {
+    enumerable: true,
+    get() {
+      return input().ready.promise
+    },
+  })
+  return ready
+}
 
 function promptTarget(serverScope: ServerScope, scope: Scope) {
   if ("draftID" in scope) return Persist.draft(scope.draftID, "prompt")
@@ -307,11 +320,7 @@ export const { use: usePrompt, provider: PromptProvider } = createSimpleContext(
       load(search.draftId ? { draftID: search.draftId } : { dir: params.dir!, id: params.id }),
     )
     const pick = (scope?: Scope) => (scope ? load(scope) : session())
-    const ready = Object.assign(() => isPromptSessionReady(session()), {
-      get promise() {
-        return session().ready.promise
-      },
-    })
+    const ready = createPromptReady(session)
 
     return {
       ready,
