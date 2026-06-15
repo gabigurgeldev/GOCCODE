@@ -4,6 +4,7 @@ import { ServerScope } from "@/utils/server-scope"
 let getPromptSessionCacheKey: typeof import("./prompt").getPromptSessionCacheKey
 let isPromptSessionReady: typeof import("./prompt").isPromptSessionReady
 let createPromptReady: typeof import("./prompt").createPromptReady
+let createPromptRouteScope: typeof import("./prompt").createPromptRouteScope
 
 beforeAll(async () => {
   mock.module("@solidjs/router", () => ({
@@ -20,6 +21,7 @@ beforeAll(async () => {
   getPromptSessionCacheKey = mod.getPromptSessionCacheKey
   isPromptSessionReady = mod.isPromptSessionReady
   createPromptReady = mod.createPromptReady
+  createPromptRouteScope = mod.createPromptRouteScope
 })
 
 describe("getPromptSessionCacheKey", () => {
@@ -64,5 +66,24 @@ describe("createPromptReady", () => {
     expect(calls).toBe(1)
     expect(ready.promise).toBe(promise)
     expect(calls).toBe(2)
+  })
+})
+
+describe("createPromptRouteScope", () => {
+  test("returns undefined until a draft or directory scope is available", () => {
+    expect(createPromptRouteScope({})).toBeUndefined()
+  })
+
+  test("prefers draft scope over route directory scope", () => {
+    expect(createPromptRouteScope({ draftId: "draft-1", dir: "/tmp/project", id: "ses_1" })).toEqual({
+      draftID: "draft-1",
+    })
+  })
+
+  test("uses route directory scope when available", () => {
+    expect(createPromptRouteScope({ dir: "/tmp/project", id: "ses_1" })).toEqual({
+      dir: "/tmp/project",
+      id: "ses_1",
+    })
   })
 })

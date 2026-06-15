@@ -161,7 +161,7 @@ type PromptStore = {
   }
 }
 
-type Scope = { draftID: string } | { dir: string; id?: string }
+export type Scope = { draftID: string } | { dir: string; id?: string }
 
 type PromptCacheEntry = {
   value: PromptSession
@@ -176,6 +176,12 @@ export const getPromptSessionCacheKey = (serverScope: ServerScope, scope: Scope)
 }
 
 export const isPromptSessionReady = (session: { ready: () => boolean }) => session.ready()
+
+export function createPromptRouteScope(input: { draftId?: string; dir?: string; id?: string }) {
+  if (input.draftId) return { draftID: input.draftId }
+  if (input.dir) return { dir: input.dir, id: input.id }
+  return undefined
+}
 
 export function createPromptReady(input: () => { ready: PromptReady }): PromptReady {
   const ready = (() => isPromptSessionReady(input())) as PromptReady
@@ -258,9 +264,9 @@ function createPromptStateValue(store: PromptStore, setStore: SetStoreFunction<P
 
 export function createPromptState() {
   const [store, setStore] = createStore<PromptStore>(promptStore())
-  const ready = Object.assign(() => true, { promise: Promise.resolve(true) })
+  const ready = Object.assign(() => true, { promise: Promise.resolve(true) }) as PromptReady
   return {
-    ready: () => ready,
+    ready,
     ...createPromptStateValue(store, setStore),
   }
 }
@@ -295,7 +301,7 @@ export const { use: usePrompt, provider: PromptProvider } = createSimpleContext(
 
     const owner = getOwner()
     const load = (scope: Scope) => {
-      const key = getPromptSessionCacheKey(serverSDK.scope, scope)
+      const key = getPromptSessionCacheKey(serverSDK().scope, scope)
       const existing = cache.get(key)
       if (existing) {
         cache.delete(key)
@@ -316,9 +322,12 @@ export const { use: usePrompt, provider: PromptProvider } = createSimpleContext(
       return entry.value
     }
 
-    const session = createMemo(() =>
-      load(search.draftId ? { draftID: search.draftId } : { dir: params.dir!, id: params.id }),
-    )
+    const fallback = createPromptState()
+    const session = createMemo(() => {
+      const scope = createPromptRouteScope({ draftId: search.draftId, dir: params.dir, id: params.id })
+      if (scope) return load(scope)
+      return fallback
+    })
     const pick = (scope?: Scope) => (scope ? load(scope) : session())
     const ready = createPromptReady(session)
 
