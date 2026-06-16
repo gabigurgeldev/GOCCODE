@@ -282,17 +282,12 @@ export function applyDirectoryEvent(input: {
       if (!parts) break
       const result = Binary.search(parts, props.partID, (p) => p.id)
       if (!result.found) break
+      // Only update the lightweight accum store during streaming. The part store
+      // text is synced when the full `message.part.updated` event arrives, which
+      // already writes the complete part object. readPartText() prefers accum over
+      // part.text, so the UI sees the latest text without a second store mutation
+      // per delta — halving reactive propagation on the hottest path.
       input.setStore("part_text_accum_delta", props.partID, (existing) => (existing ?? "") + props.delta)
-      input.setStore(
-        "part",
-        props.messageID,
-        produce((draft) => {
-          const part = draft[result.index]
-          const field = props.field as keyof typeof part
-          const existing = part[field] as string | undefined
-          ;(part[field] as string) = (existing ?? "") + props.delta
-        }),
-      )
       break
     }
     case "vcs.branch.updated": {

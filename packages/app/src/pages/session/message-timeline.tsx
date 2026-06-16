@@ -258,7 +258,7 @@ function TimelineDiffView(props: { diff: SummaryDiff }) {
 
   return (
     <div data-slot="session-turn-diff-view" data-scrollable>
-      <Dynamic component={fileComponent} mode="diff" virtualize={false} fileDiff={view.fileDiff} />
+      <Dynamic component={fileComponent} mode="diff" virtualize={true} fileDiff={view.fileDiff} />
     </div>
   )
 }
@@ -460,27 +460,29 @@ export function MessageTimeline(props: {
     if (!id) return emptyAssistantMessages
     return assistantMessagesByParent().get(id) ?? emptyAssistantMessages
   })
-  const activeAssistantContentVersion = createMemo(() =>
-    activeAssistantMessages()
-      .flatMap((message) => [
-        `${message.id}:${message.time.completed ?? ""}:${message.error?.name ?? ""}`,
-        ...getMsgParts(message.id).map((part) => {
-          if (part.type === "text" || part.type === "reasoning") return `${part.id}:${part.type}:${part.text.length}`
-          if (part.type === "tool") {
-            const metadata = "metadata" in part.state ? part.state.metadata : undefined
-            const output =
-              "output" in part.state && typeof part.state.output === "string" ? part.state.output.length : 0
-            const metadataOutput =
-              metadata && typeof metadata === "object" && "output" in metadata && typeof metadata.output === "string"
-                ? metadata.output.length
-                : 0
-            return `${part.id}:${part.tool}:${part.state.status}:${output}:${metadataOutput}`
-          }
-          return `${part.id}:${part.type}`
-        }),
-      ])
-      .join("|"),
-  )
+  // Track content changes with a lightweight counter instead of building a massive
+  // concatenated string fingerprint on every delta. The counter increments whenever
+  // any active assistant message's parts change, which is sufficient to trigger
+  // scroll-to-bottom effects without O(n) string allocation per SSE delta.
+  let contentVersionCounter = 0
+  const activeAssistantContentVersion = createMemo(() => {
+    const messages = activeAssistantMessages()
+    // Subscribe to part arrays and key fields that affect layout
+    for (const message of messages) {
+      message.time.completed
+      message.error?.name
+      const parts = getMsgParts(message.id)
+      for (const part of parts) {
+        if (part.type === "text" || part.type === "reasoning") {
+          part.text.length
+        } else if (part.type === "tool") {
+          part.state.status
+        }
+        part.id
+      }
+    }
+    return ++contentVersionCounter
+  })
 
   createEffect(
     on(
@@ -597,7 +599,7 @@ export function MessageTimeline(props: {
     // Workaround for virtua issue #301: virtua does not expose a synchronous item-resize hook for
     // "stay at bottom if already at bottom". Tool rows can briefly outgrow the measured virtual
     // height, so keep the scroll container bottom-locked for a few frames while measurement settles.
-    bottomAnchorFrames = 90
+    bottomAnchorFrames = 12
     if (bottomAnchorFrame !== undefined) return
 
     const tick = () => {
@@ -607,7 +609,7 @@ export function MessageTimeline(props: {
         return
       }
 
-      bottomAnchorFrames = working() ? 12 : bottomAnchorFrames - 1
+      bottomAnchorFrames = working() ? 6 : bottomAnchorFrames - 1
       if (bottomAnchorFrames <= 0) return
       bottomAnchorFrame = requestAnimationFrame(tick)
     }
@@ -1063,7 +1065,7 @@ export function MessageTimeline(props: {
                 toolOpen={toolOpen[part().id] ?? defaultOpen()}
                 onToolOpenChange={(open) => setToolOpen(part().id, open)}
                 deferToolContent={false}
-                virtualizeDiff={false}
+                virtualizeDiff={true}
               />
             )}
           </Show>
