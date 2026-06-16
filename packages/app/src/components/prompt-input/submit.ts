@@ -1,4 +1,5 @@
 import type { Message, Session } from "@opencode-ai/sdk/v2/client"
+import { useMutation } from "@tanstack/solid-query"
 import { showToast } from "@/utils/toast"
 import { base64Encode } from "@opencode-ai/core/util/encode"
 import { Binary } from "@opencode-ai/core/util/binary"
@@ -293,19 +294,6 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       next.splice(result.index, 0, info)
       return next
     })
-  }
-
-  let submitting = false
-  const handleSubmit = async (event: Event) => {
-    event.preventDefault()
-
-    if (submitting) return
-    submitting = true
-    try {
-      return await submit()
-    } finally {
-      submitting = false
-    }
   }
 
   const submit = async () => {
@@ -606,6 +594,17 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       restoreCommentItems(commentItems)
       restoreInput()
     })
+  }
+
+  const submitMutation = useMutation(() => ({
+    mutationFn: submit,
+  }))
+
+  const handleSubmit = (event: Event) => {
+    event.preventDefault()
+
+    if (submitMutation.isPending) return
+    return submitMutation.mutateAsync()
   }
 
   return {
