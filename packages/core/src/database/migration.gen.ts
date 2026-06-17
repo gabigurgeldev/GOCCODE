@@ -37,5 +37,7 @@ export const migrations = (
     import("./migration/20260611035744_credential"),
     import("./migration/20260611192811_lush_chimera"),
     import("./migration/20260612174303_project_dir_strategy"),
+    import("./migration/20260616095854_session_slug_unique"),
+    import("./migration/20260616101412_s2s_tables"),
   ])
 ).map((module) => module.default) satisfies DatabaseMigration.Migration[]
