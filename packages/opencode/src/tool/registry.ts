@@ -5,6 +5,7 @@ import { PlanExitTool } from "./plan"
 import { Session } from "@/session/session"
 import { QuestionTool } from "./question"
 import { MessageTool } from "./message"
+import { S2STool } from "./s2s"
 import { ShellTool } from "./shell"
 import { EditTool } from "./edit"
 import { GlobTool } from "./glob"
@@ -43,6 +44,7 @@ import { InstanceState } from "@/effect/instance-state"
 import { EffectBridge } from "@/effect/bridge"
 import { Question } from "../question"
 import { Messaging } from "../messaging"
+import { S2SStore } from "@/s2s/store"
 import { Todo } from "../session/todo"
 import { LSP } from "@/lsp/lsp"
 import { Instruction } from "../session/instruction"
@@ -101,6 +103,7 @@ export const layer = Layer.effect(
     const read = yield* ReadTool
     const question = yield* QuestionTool
     const message = yield* MessageTool
+    const s2s = yield* S2STool
     const todo = yield* TodoWriteTool
     const lsptool = yield* LspTool
     const plan = yield* PlanExitTool
@@ -222,6 +225,7 @@ export const layer = Layer.effect(
           patch: Tool.init(patchtool),
           question: Tool.init(question),
           message: Tool.init(message),
+          s2s: Tool.init(s2s),
           lsp: Tool.init(lsptool),
           plan: Tool.init(plan),
         })
@@ -232,6 +236,7 @@ export const layer = Layer.effect(
             tool.invalid,
             ...(questionEnabled ? [tool.question] : []),
             ...(flags.experimentalAgentMessaging ? [tool.message] : []),
+            ...(flags.experimentalS2S ? [tool.s2s] : []),
             tool.shell,
             tool.read,
             tool.glob,
@@ -353,7 +358,11 @@ export const defaultLayer = Layer.suspend(() =>
       Layer.provide(CrossSpawnSpawner.defaultLayer),
       Layer.provide(Truncate.defaultLayer),
     )
-    .pipe(Layer.provide(Database.defaultLayer), Layer.provide(RuntimeFlags.defaultLayer)),
+    .pipe(
+      Layer.provide(S2SStore.defaultLayer),
+      Layer.provide(Database.defaultLayer),
+      Layer.provide(RuntimeFlags.defaultLayer),
+    ),
 )
 
 function isZodType(value: unknown): value is z.ZodType {
@@ -438,6 +447,7 @@ export const node = LayerNode.make(layer.pipe(Layer.provide(Ripgrep.defaultLayer
   Question.node,
   Permission.node,
   Messaging.node,
+  S2SStore.node,
   Todo.node,
   Agent.node,
   Skill.node,

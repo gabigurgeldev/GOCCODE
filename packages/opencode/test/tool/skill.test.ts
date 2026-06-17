@@ -29,7 +29,10 @@ afterEach(async () => {
 
 const node = CrossSpawnSpawner.defaultLayer
 
-const it = testEffect(Layer.mergeAll(ToolRegistry.defaultLayer, node).pipe(Layer.provide(Ripgrep.defaultLayer)))
+const it = testEffect(
+  Layer.mergeAll(ToolRegistry.defaultLayer, node)
+    .pipe(Layer.provide(Ripgrep.defaultLayer)) as unknown as Layer.Layer<any, any, never>,
+)
 
 describe("tool.skill", () => {
   it.instance("execute returns skill content block with files", () =>

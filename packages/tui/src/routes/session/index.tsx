@@ -1537,14 +1537,13 @@ function UserMessage(props: {
       </Show>
       <For each={markers()}>
         {(part) => {
-          const kind = (part.metadata as { marker?: { kind?: string } } | undefined)?.marker?.kind
-          const label = kind === "interrupt" ? "Interrupt" : kind === "message" ? "Message" : "Inbox"
+          // Marker.render() already prefixes the text with a self-describing
+          // glyph + verb (e.g. "✉ Inbox from <slug>: <body>", "✉ Message from
+          // subagent: <body>", "⊘ Steered by user"), so the row is just the
+          // rendered marker text — no separate hardcoded label here.
           return (
             <box marginTop={1} paddingLeft={3}>
-              <text fg={theme.textMuted}>
-                <span style={{ fg: theme.textMuted, bold: true }}>{label}</span>
-                <span style={{ fg: theme.textMuted }}> · {part.text}</span>
-              </text>
+              <text fg={theme.textMuted}>{part.text}</text>
             </box>
           )
         }}

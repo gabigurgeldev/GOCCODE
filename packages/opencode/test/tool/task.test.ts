@@ -48,10 +48,12 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}) =>
     Database.defaultLayer,
     Messaging.defaultLayer,
     RuntimeFlags.layer(flags),
-  ).pipe(Layer.provide(Ripgrep.defaultLayer))
+  ) as unknown as Layer.Layer<any, any, never>
 
-const it = testEffect(layer())
-const background = testEffect(layer({ experimentalBackgroundSubagents: true }))
+const withRipgrep = (flags: Partial<RuntimeFlags.Info> = {}) => layer(flags).pipe(Layer.provide(Ripgrep.defaultLayer))
+
+const it = testEffect(withRipgrep())
+const background = testEffect(withRipgrep({ experimentalBackgroundSubagents: true }))
 
 function defer<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void
