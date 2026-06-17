@@ -22,6 +22,7 @@ import { LLM } from "@/session/llm"
 import { LSP } from "@/lsp/lsp"
 import { MCP } from "../../src/mcp"
 import { Messaging } from "../../src/messaging"
+import { S2SStore } from "../../src/s2s/store"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { Permission } from "@/permission"
 import { Plugin } from "../../src/plugin"
@@ -293,8 +294,12 @@ function makeRunLoopLayer(flagOn: boolean) {
     Database.defaultLayer,
     EventV2Bridge.defaultLayer,
     Interrupt.defaultLayer,
+    S2SStore.defaultLayer,
   ).pipe(Layer.provideMerge(runLoopInfra))
-  const messaging = Messaging.layer.pipe(Layer.provideMerge(deps))
+  const messaging = Messaging.layer.pipe(
+    Layer.provideMerge(deps),
+    Layer.provideMerge(S2SStore.defaultLayer),
+  )
   const todo = Todo.layer.pipe(Layer.provideMerge(deps))
   const question = Question.layer.pipe(Layer.provideMerge(deps))
   const registry = ToolRegistry.layer
@@ -342,10 +347,20 @@ function makeRunLoopLayer(flagOn: boolean) {
   )
 }
 
-const runLoopLayerFlagOn = Layer.mergeAll(TestLLMServer.layer, makeRunLoopLayer(true))
-const runLoopLayerFlagOff = Layer.mergeAll(TestLLMServer.layer, makeRunLoopLayer(false))
-const runLoopIt = testEffect(runLoopLayerFlagOn)
-const runLoopItFlagOff = testEffect(runLoopLayerFlagOff)
+const database = Database.layerFromPath(":memory:")
+
+const runLoopLayerFlagOn = Layer.mergeAll(TestLLMServer.layer, makeRunLoopLayer(true)) as Layer.Layer<
+  any,
+  any,
+  never
+>
+const runLoopLayerFlagOff = Layer.mergeAll(TestLLMServer.layer, makeRunLoopLayer(false)) as Layer.Layer<
+  any,
+  any,
+  never
+>
+const runLoopIt = testEffect(runLoopLayerFlagOn.pipe(Layer.provide(database)))
+const runLoopItFlagOff = testEffect(runLoopLayerFlagOff.pipe(Layer.provide(database)))
 
 const writeConfig = Effect.fn("CoordinatorMessagingDrainTest.writeConfig")(function* (
   dir: string,

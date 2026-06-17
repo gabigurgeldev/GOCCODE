@@ -59,7 +59,7 @@ const it = testEffect(
     Project.defaultLayer,
     workspaceLayer,
     Socket.layerWebSocketConstructorGlobal,
-  ).pipe(Layer.provide(Ripgrep.defaultLayer)),
+  ).pipe(Layer.provide(Ripgrep.defaultLayer)) as unknown as Layer.Layer<any, any, never>,
 )
 
 type ProxiedRequest = {
