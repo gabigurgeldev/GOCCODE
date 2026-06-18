@@ -60,6 +60,8 @@ import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
+import { isOverflow, usable } from "./overflow"
+import { Token } from "@/util/token"
 
 // @ts-ignore
 globalThis.AI_SDK_LOG_WARNINGS = false
@@ -76,6 +78,7 @@ IMPORTANT:
 - This tool provides your final answer - no further actions are taken after calling it`
 
 const STRUCTURED_OUTPUT_SYSTEM_PROMPT = `IMPORTANT: The user has requested structured output. You MUST use the StructuredOutput tool to provide your final response. Do NOT respond with plain text - you MUST call the StructuredOutput tool with your answer formatted according to the schema.`
+const EMPTY_RESPONSE_RETRY_LIMIT = 2
 
 function isOrphanedInterruptedTool(part: SessionV1.ToolPart) {
   // cleanup() marks abandoned tool_use blocks this way after retries/aborts.
@@ -83,8 +86,65 @@ function isOrphanedInterruptedTool(part: SessionV1.ToolPart) {
   return part.state.status === "error" && part.state.metadata?.interrupted === true
 }
 
+function hasMeaningfulAssistantOutput(parts: SessionV1.Part[]) {
+  return parts.some((part) => {
+    if (part.type === "text") return part.text.trim().length > 0
+    return part.type === "tool" || part.type === "patch" || part.type === "compaction"
+  })
+}
+
+function isEmptyAssistantResponse(info: SessionV1.Assistant, parts: SessionV1.Part[]) {
+  return !info.error && !hasMeaningfulAssistantOutput(parts)
+}
+
+function hasContextPressure(msgs: SessionV1.WithParts[], model: Provider.Model, cfg: Config.Info) {
+  return msgs
+    .slice(msgs.findLastIndex((msg) => msg.parts.some((part) => part.type === "compaction")) + 1)
+    .some((msg) => msg.info.role === "assistant" && (msg.info.finish === "length" || isOverflow({ cfg, tokens: msg.info.tokens, model })))
+}
+
+function hasRequestContextPressure(input: {
+  cfg: Config.Info
+  model: Provider.Model
+  system: string[]
+  messages: unknown[]
+  outputTokenMax?: number
+}) {
+  if (input.cfg.compaction?.auto === false) return false
+  if (input.model.limit.context === 0) return false
+  return Token.estimate(JSON.stringify({ system: input.system, messages: input.messages })) >= usable(input)
+}
+
+function hasCompactionContinueMetadata(msg: SessionV1.WithParts | undefined) {
+  return (
+    msg?.parts.some((part) => part.type === "text" && part.synthetic && part.metadata?.compaction_continue === true) ??
+    false
+  )
+}
+
+function isAutomaticCompactionContinuation(msgs: SessionV1.WithParts[], lastUserMsg: SessionV1.WithParts | undefined) {
+  if (!lastUserMsg) return false
+  if (!hasCompactionContinueMetadata(lastUserMsg)) return false
+
+  const compaction = msgs.findLast(
+    (msg) =>
+      msg.info.role === "user" &&
+      msg.info.id < lastUserMsg.info.id &&
+      msg.parts.some((part) => part.type === "compaction" && part.auto === true),
+  )
+  if (!compaction) return false
+  return msgs.some(
+    (msg) =>
+      msg.info.role === "assistant" &&
+      msg.info.summary === true &&
+      msg.info.parentID === compaction.info.id &&
+      msg.info.id < lastUserMsg.info.id,
+  )
+}
+
 export interface Interface {
   readonly cancel: (sessionID: SessionID) => Effect.Effect<void>
+  readonly cancelOrdinary: (sessionID: SessionID) => Effect.Effect<void>
   readonly prompt: (input: PromptInput) => Effect.Effect<SessionV1.WithParts, Image.Error>
   readonly loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts>
   readonly shell: (input: ShellInput) => Effect.Effect<SessionV1.WithParts, Session.BusyError>
@@ -135,6 +195,12 @@ export const layer = Layer.effect(
 
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (sessionID: SessionID) {
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
+      yield* state.cancel(sessionID)
+    })
+
+    const cancelOrdinary = Effect.fn("SessionPrompt.cancelOrdinary")(function* (sessionID: SessionID) {
+      yield* Effect.logInfo("cancel ordinary", { sessionID })
+      if ((yield* compaction.state(sessionID)).type !== "idle") return
       yield* state.cancel(sessionID)
     })
 
@@ -1102,11 +1168,23 @@ export const layer = Layer.effect(
       return { info, parts }
     }, Effect.scoped)
 
+    const waitForPromptAppendBoundary = Effect.fn("SessionPrompt.waitForPromptAppendBoundary")(function* (
+      sessionID: SessionID,
+    ) {
+      const compact = yield* compaction.state(sessionID)
+      if (compact.type === "idle") return
+      yield* compaction.markResume(sessionID)
+      if (compact.type === "active" && compact.messageID) yield* loop({ sessionID })
+      if (compact.type === "pending") yield* loop({ sessionID })
+      yield* compaction.waitForIdle(sessionID)
+    })
+
     const prompt: (input: PromptInput) => Effect.Effect<SessionV1.WithParts, Image.Error> = Effect.fn(
       "SessionPrompt.prompt",
     )(function* (input: PromptInput) {
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
       yield* revert.cleanup(session)
+      yield* waitForPromptAppendBoundary(input.sessionID)
       const message = yield* createUserMessage(input)
       yield* sessions.touch(input.sessionID)
 
@@ -1129,6 +1207,55 @@ export const layer = Layer.effect(
       const msgs = yield* sessions.messages({ sessionID, limit: 1 }).pipe(Effect.orDie)
       if (msgs.length > 0) return msgs[0]
       throw new Error("Impossible")
+    })
+
+    const processCompactionTask = Effect.fn("SessionPrompt.processCompactionTask")(function* (input: {
+      messages: SessionV1.WithParts[]
+      parentID: MessageID
+      sessionID: SessionID
+      auto: boolean
+      overflow?: boolean
+    }) {
+      if (input.auto !== true) return yield* compaction.process(input)
+
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const exit = yield* compaction.process(input).pipe(Effect.exit)
+        if (Exit.isSuccess(exit) && exit.value === "continue") return "continue" as const
+        if (Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)) return yield* Effect.failCause(exit.cause)
+        if (attempt === 3) break
+
+        yield* status.set(input.sessionID, {
+          type: "retry",
+          attempt,
+          message: `Automatic compaction failed; retrying compaction ${attempt}/2`,
+          next: Date.now(),
+        })
+      }
+
+      const error = new NamedError.Unknown({ message: "Automatic compaction failed after 3 attempts" })
+      yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: error.toObject() })
+      throw error
+    })
+
+    const handleAutoCompactionCreateResult = Effect.fn("SessionPrompt.handleAutoCompactionCreateResult")(function* (
+      sessionID: SessionID,
+      result: SessionCompaction.CreateResult,
+    ) {
+      if (result.type !== "joined") return
+      yield* compaction.markResume(sessionID)
+      yield* compaction.waitForIdle(sessionID)
+    })
+
+    const waitForCompactionBoundary = Effect.fn("SessionPrompt.waitForCompactionBoundary")(function* (
+      sessionID: SessionID,
+    ) {
+      const compact = yield* compaction.state(sessionID)
+      if (compact.type === "idle") return false
+      yield* compaction.markResume(sessionID)
+      if (compact.type === "active") {
+        yield* compaction.waitForIdle(sessionID)
+      }
+      return true
     })
 
     const runLoop: (sessionID: SessionID) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.run")(
@@ -1191,23 +1318,40 @@ export const layer = Layer.effect(
               history: msgs,
             }).pipe(Effect.ignore, Effect.forkIn(scope))
 
-          const model = yield* getModel(lastUser.model.providerID, lastUser.model.modelID, sessionID)
           const task = tasks.pop()
 
-          if (task?.type === "subtask") {
-            yield* handleSubtask({ task, model, lastUser, sessionID, session, msgs })
-            continue
-          }
-
           if (task?.type === "compaction") {
-            const result = yield* compaction.process({
+            const compact = yield* compaction.state(sessionID)
+            const processing =
+              compact.type === "active" &&
+              compact.messageID === task.messageID &&
+              msgs.some(
+                (msg) =>
+                  msg.info.role === "assistant" && msg.info.summary === true && msg.info.parentID === task.messageID,
+              )
+            if (processing) {
+              yield* compaction.markResume(sessionID)
+              yield* compaction.waitForIdle(sessionID)
+              continue
+            }
+            const result = yield* processCompactionTask({
               messages: msgs,
               parentID: lastUser.id,
               sessionID,
               auto: task.auto,
               overflow: task.overflow,
             })
+            if (yield* compaction.drainResume(sessionID)) continue
             if (result === "stop") break
+            continue
+          }
+
+          if (yield* waitForCompactionBoundary(sessionID)) continue
+
+          const model = yield* getModel(lastUser.model.providerID, lastUser.model.modelID, sessionID)
+
+          if (task?.type === "subtask") {
+            yield* handleSubtask({ task, model, lastUser, sessionID, session, msgs })
             continue
           }
 
@@ -1216,7 +1360,8 @@ export const layer = Layer.effect(
             lastFinished.summary !== true &&
             (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model }))
           ) {
-            yield* compaction.create({ sessionID, agent: lastUser.agent, model: lastUser.model, auto: true })
+            const result = yield* compaction.create({ sessionID, agent: lastUser.agent, model: lastUser.model, auto: true })
+            yield* handleAutoCompactionCreateResult(sessionID, result)
             continue
           }
 
@@ -1235,6 +1380,8 @@ export const layer = Layer.effect(
             Effect.provideService(FSUtil.Service, fsys),
             Effect.provideService(Session.Service, sessions),
           )
+
+          if (yield* waitForCompactionBoundary(sessionID)) continue
 
           const msg: SessionV1.Assistant = {
             id: MessageID.ascending(),
@@ -1262,6 +1409,11 @@ export const layer = Layer.effect(
             msg.time.completed = Date.now()
             yield* sessions.updateMessage(msg)
           })
+
+          if (yield* waitForCompactionBoundary(sessionID)) {
+            yield* finalizeInterruptedAssistant
+            continue
+          }
 
           const handle = yield* processor
             .create({
@@ -1324,6 +1476,8 @@ export const layer = Layer.effect(
 
             yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
 
+            if (yield* waitForCompactionBoundary(sessionID)) return "continue" as const
+
             const [skills, env, instructions, modelMsgs] = yield* Effect.all([
               sys.skills(agent),
               sys.environment(model),
@@ -1333,18 +1487,52 @@ export const layer = Layer.effect(
             const system = [...env, ...instructions, ...(skills ? [skills] : [])]
             const format = lastUser.format ?? { type: "text" as const }
             if (format.type === "json_schema") system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
-            const result = yield* handle.process({
+            const requestMessages = [...modelMsgs, ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS }] : [])]
+            const cfg = yield* config.get().pipe(Effect.provideService(Config.Service, config))
+            const hasPreRequestContextPressure = hasRequestContextPressure({
+              cfg,
+              model,
+              system,
+              messages: requestMessages,
+              outputTokenMax: flags.outputTokenMax,
+            })
+            const streamInput = {
               user: lastUser,
               agent,
               permission: session.permission,
               sessionID,
               parentSessionID: session.parentID,
               system,
-              messages: [...modelMsgs, ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS }] : [])],
+              messages: requestMessages,
               tools,
               model,
-              toolChoice: format.type === "json_schema" ? "required" : undefined,
-            })
+              toolChoice: format.type === "json_schema" ? ("required" as const) : undefined,
+            }
+            const isCompactionContinue = isAutomaticCompactionContinuation(msgs, lastUserMsg)
+            const isCompactionContinuePrompt = hasCompactionContinueMetadata(lastUserMsg)
+            let result: "compact" | "stop" | "continue" = "continue"
+            let currentParts: SessionV1.Part[] = []
+            let isEmpty = false
+            for (let attempt = 0; attempt <= EMPTY_RESPONSE_RETRY_LIMIT; attempt++) {
+              result = yield* handle.process(streamInput)
+              currentParts = yield* MessageV2.parts(handle.message.id).pipe(
+                Effect.provideService(Database.Service, database),
+              )
+              isEmpty = isEmptyAssistantResponse(handle.message, currentParts)
+              if (!isEmpty) break
+              if (result !== "continue") break
+              if (isCompactionContinuePrompt) break
+              if (isCompactionContinue) break
+              if (hasPreRequestContextPressure || hasContextPressure(msgs, model, cfg)) break
+              if (attempt === EMPTY_RESPONSE_RETRY_LIMIT) break
+
+              yield* status.set(sessionID, {
+                type: "retry",
+                attempt: attempt + 1,
+                message: `Model returned an empty response; retrying ${attempt + 1}/${EMPTY_RESPONSE_RETRY_LIMIT}`,
+                next: Date.now(),
+              })
+            }
 
             if (structured !== undefined) {
               handle.message.structured = structured
@@ -1377,16 +1565,50 @@ export const layer = Layer.effect(
               }
             }
 
-            if (result === "stop") return "break" as const
+            if (isEmpty && isCompactionContinue) {
+              handle.message.error = new NamedError.Unknown({
+                message: "Model returned an empty response after automatic compaction; stopping to avoid a compaction loop.",
+              }).toObject()
+              handle.message.finish = "error"
+              yield* sessions.updateMessage(handle.message)
+              return "break" as const
+            }
+
             if (result === "compact") {
-              yield* compaction.create({
+              const compact = yield* compaction.create({
                 sessionID,
                 agent: lastUser.agent,
                 model: lastUser.model,
                 auto: true,
-                overflow: !handle.message.finish,
+                overflow: !handle.message.finish || handle.message.finish === "unknown",
               })
+              yield* handleAutoCompactionCreateResult(sessionID, compact)
+              return "continue" as const
             }
+
+            if (isEmpty) {
+              if (hasPreRequestContextPressure || hasContextPressure(msgs, model, cfg)) {
+                const compact = yield* compaction.create({
+                  sessionID,
+                  agent: lastUser.agent,
+                  model: lastUser.model,
+                  auto: true,
+                  overflow: true,
+                })
+                yield* handleAutoCompactionCreateResult(sessionID, compact)
+                return "continue" as const
+              }
+
+              handle.message.error = new NamedError.Unknown({
+                message:
+                  "Model returned an empty response with no content, tool call, or patch; stopping instead of continuing silently.",
+              }).toObject()
+              handle.message.finish = "error"
+              yield* sessions.updateMessage(handle.message)
+              return "break" as const
+            }
+
+            if (result === "stop") return "break" as const
             return "continue" as const
           }).pipe(
             Effect.ensuring(instruction.clear(handle.message.id)),
@@ -1401,11 +1623,12 @@ export const layer = Layer.effect(
       },
     )
 
-    const loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.loop")(function* (
-      input: LoopInput,
-    ) {
-      return yield* state.ensureRunning(input.sessionID, lastAssistant(input.sessionID), runLoop(input.sessionID))
-    })
+    const loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.loop")(
+      function* (input: LoopInput) {
+        if ((yield* compaction.state(input.sessionID)).type !== "idle") yield* compaction.markResume(input.sessionID)
+        return yield* state.ensureRunning(input.sessionID, lastAssistant(input.sessionID), runLoop(input.sessionID))
+      },
+    )
 
     const shell: (input: ShellInput) => Effect.Effect<SessionV1.WithParts, Session.BusyError> = Effect.fn(
       "SessionPrompt.shell",
@@ -1541,9 +1764,10 @@ export const layer = Layer.effect(
       return result
     })
 
-    return Service.of({
-      cancel,
-      prompt,
+      return Service.of({
+        cancel,
+        cancelOrdinary,
+        prompt,
       loop,
       shell,
       command,
@@ -1636,7 +1860,7 @@ export const CommandInput = Schema.Struct({
   arguments: Schema.String,
   command: Schema.String,
   variant: Schema.optional(Schema.String),
-  // Inlined (no identifier annotation) to keep the original SDK output — the
+  // Inlined (no identifier annotation) to keep the original SDK output �?the
   // PromptInput call site below references FilePartInput by ref via the
   // Schema export in message-v2.ts.
   parts: Schema.optional(

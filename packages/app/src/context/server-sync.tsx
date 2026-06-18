@@ -263,6 +263,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
       const next = trimSessions(store.session, {
         limit: retainedLimit,
         permission: store.permission,
+        question: store.question,
       })
       if (next.length !== store.session.length) {
         setStore("session", reconcile(next, { key: "id" }))
@@ -292,6 +293,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
               const sessions = trimSessions([...nonArchived, ...childSessions], {
                 limit,
                 permission: store.permission,
+                question: store.question,
               })
               batch(() => {
                 setStore(
