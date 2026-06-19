@@ -365,6 +365,22 @@ export namespace Tool {
   })
   export type Progress = typeof Progress.Type
 
+  export const ProgressReport = EventV2.define({
+    type: "session.next.tool.progress.report",
+    ...options,
+    schema: {
+      ...ToolBase,
+      report: Schema.Struct({
+        progress: Schema.Number,
+        total: Schema.Number.pipe(Schema.optional),
+        message: Schema.String.pipe(Schema.optional),
+        source: Schema.String.pipe(Schema.optional),
+      }),
+      structured: Schema.Record(Schema.String, Schema.Any),
+    },
+  })
+  export type ProgressReport = typeof ProgressReport.Type
+
   export const Success = EventV2.define({
     type: "session.next.tool.success",
     ...options,
@@ -489,6 +505,7 @@ const DurableDefinitions = [
   Tool.Input.Ended,
   Tool.Called,
   Tool.Progress,
+  Tool.ProgressReport,
   Tool.Success,
   Tool.Failed,
   Reasoning.Started,

@@ -41,6 +41,7 @@ export type Event =
   | EventSessionNextToolInputEnded
   | EventSessionNextToolCalled
   | EventSessionNextToolProgress
+  | EventSessionNextToolProgressReport
   | EventSessionNextToolSuccess
   | EventSessionNextToolFailed
   | EventSessionNextRetried
@@ -1124,6 +1125,25 @@ export type GlobalEvent = {
       }
     | {
         id: string
+        type: "session.next.tool.progress.report"
+        properties: {
+          timestamp: number
+          sessionID: string
+          assistantMessageID: string
+          callID: string
+          report: {
+            progress: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+            total?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+            message?: string
+            source?: string
+          }
+          structured: {
+            [key: string]: unknown
+          }
+        }
+      }
+    | {
+        id: string
         type: "session.next.tool.success"
         properties: {
           timestamp: number
@@ -1654,6 +1674,7 @@ export type GlobalEvent = {
     | SyncEventSessionNextToolInputEnded
     | SyncEventSessionNextToolCalled
     | SyncEventSessionNextToolProgress
+    | SyncEventSessionNextToolProgressReport
     | SyncEventSessionNextToolSuccess
     | SyncEventSessionNextToolFailed
     | SyncEventSessionNextRetried
@@ -3479,6 +3500,32 @@ export type SyncEventSessionNextToolProgress = {
   }
 }
 
+export type SyncEventSessionNextToolProgressReport = {
+  type: "sync"
+  id: string
+  syncEvent: {
+    type: "session.next.tool.progress.report.1"
+    id: string
+    seq: number
+    aggregateID: string
+    data: {
+      timestamp: number
+      sessionID: string
+      assistantMessageID: string
+      callID: string
+      report: {
+        progress: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        total?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        message?: string
+        source?: string
+      }
+      structured: {
+        [key: string]: unknown
+      }
+    }
+  }
+}
+
 export type SyncEventSessionNextToolSuccess = {
   type: "sync"
   id: string
@@ -4645,6 +4692,26 @@ export type EventSessionNextToolProgress = {
       [key: string]: unknown
     }
     content: Array<ToolTextContent | ToolFileContent>
+  }
+}
+
+export type EventSessionNextToolProgressReport = {
+  id: string
+  type: "session.next.tool.progress.report"
+  properties: {
+    timestamp: number
+    sessionID: string
+    assistantMessageID: string
+    callID: string
+    report: {
+      progress: number | "NaN" | "Infinity" | "-Infinity"
+      total?: number | "NaN" | "Infinity" | "-Infinity"
+      message?: string
+      source?: string
+    }
+    structured: {
+      [key: string]: unknown
+    }
   }
 }
 
