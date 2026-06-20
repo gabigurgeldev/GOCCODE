@@ -10,6 +10,7 @@ import {
   createMemo,
   createEffect,
   createComputed,
+  createSignal,
   on,
   onMount,
   untrack,
@@ -41,6 +42,7 @@ import { useSDK } from "@/context/sdk"
 import { useServerSDK } from "@/context/server-sdk"
 import { useSettings } from "@/context/settings"
 import { useSync } from "@/context/sync"
+import { messageBefore } from "@/context/revert-page"
 import { useTerminal } from "@/context/terminal"
 import { type FollowupDraft, sendFollowupDraft } from "@/components/prompt-input/submit"
 import { createSessionComposerState, SessionComposerRegion } from "@/pages/session/composer"
@@ -71,6 +73,11 @@ import { useUsageExceededDialogs } from "./session/usage-exceeded-dialogs"
 
 type FollowupItem = FollowupDraft & { id: string }
 type FollowupEdit = Pick<FollowupItem, "id" | "prompt" | "context">
+type RevertPreview = {
+  userCount: number
+  nextMessageID?: string
+  items: { id: string; text: string }[]
+}
 const emptyFollowups: FollowupItem[] = []
 
 type ChangeMode = "git" | "branch" | "turn"
@@ -215,8 +222,9 @@ export default function Page() {
   })
   const activeTab = tabState.activeTab
   const activeFileTab = tabState.activeFileTab
-  const revertMessageID = createMemo(() => info()?.revert?.messageID)
-  const timeline = createTimelineModel({ sessionID: () => params.id, revertMessageID })
+  const revertInfo = createMemo(() => info()?.revert)
+  const revertMessageID = createMemo(() => revertInfo()?.messageID)
+  const timeline = createTimelineModel({ sessionID: () => params.id, revert: revertInfo })
   const historyLoading = timeline.history.loading
   const historyMore = timeline.history.more
   const lastUserMessage = timeline.lastUserMessage
@@ -252,6 +260,19 @@ export default function Page() {
         if (!prev) return
         if (next.dir === prev.dir && next.id === prev.id) return
         if (prev.id && !next.id) local.session.reset()
+      },
+      { defer: true },
+    ),
+  )
+
+  createEffect(
+    on(
+      () => [params.id, revertMessageID()] as const,
+      ([id, revert], prev) => {
+        if (!id) return
+        if (prev && prev[0] === id && prev[1] === revert) return
+        if (!prev) return
+        void sync().session.sync(id, { force: true })
       },
       { defer: true },
     ),
@@ -500,6 +521,28 @@ export default function Page() {
 
   const hasScrollGesture = () => Date.now() - ui.scrollGesture < scrollGestureWindowMs
 
+  const [revertPreview, setRevertPreview] = createSignal<RevertPreview>()
+  let revertPreviewEpoch = 0
+  createEffect(
+    on(
+      () => [params.id, revertMessageID()] as const,
+      ([sessionID, revert]) => {
+        const epoch = ++revertPreviewEpoch
+        setRevertPreview(undefined)
+        if (!sessionID || !revert) return
+        void sdk()
+          .client.session.revertPreview({ sessionID })
+          .then((result) => {
+            if (epoch !== revertPreviewEpoch) return
+            setRevertPreview(result.data ?? undefined)
+          })
+          .catch(() => {
+            if (epoch !== revertPreviewEpoch) return
+            setRevertPreview(undefined)
+          })
+      },
+    ),
+  )
   createEffect(
     on(
       () => {
@@ -751,6 +794,7 @@ export default function Page() {
     setActiveMessage,
     focusInput,
     review: reviewTab,
+    nextRevertMessageID: () => revertPreview()?.nextMessageID,
   })
 
   const openReviewFile = createOpenReviewFile({
@@ -1181,6 +1225,21 @@ export default function Page() {
       attachmentName: language.t("common.attachment"),
     })
 
+  const loadPromptDraft = async (sessionID: string, id: string) => {
+    const parts = sync().data.part[id]
+    if (parts) {
+      return extractPromptFromParts(parts, {
+        directory: sdk().directory,
+        attachmentName: language.t("common.attachment"),
+      })
+    }
+    const result = await sdk().client.session.message({ sessionID, messageID: id })
+    return extractPromptFromParts(result.data?.parts ?? [], {
+      directory: sdk().directory,
+      attachmentName: language.t("common.attachment"),
+    })
+  }
+
   const line = (id: string) => {
     const text = draft(id)
       .map((part) => (part.type === "image" ? `[image:${part.filename}]` : part.content))
@@ -1205,15 +1264,6 @@ export default function Page() {
       if (idx < 0) return list
       const out = list.slice()
       out[idx] = next
-      return out
-    })
-
-  const roll = (sessionID: string, next: NonNullable<ReturnType<typeof info>>["revert"]) =>
-    sync().set("session", (list) => {
-      const idx = list.findIndex((item) => item.id === sessionID)
-      if (idx < 0) return list
-      const out = list.slice()
-      out[idx] = { ...out[idx], revert: next }
       return out
     })
 
@@ -1343,22 +1393,15 @@ export default function Page() {
   const revertMutation = useMutation(() => ({
     mutationFn: async (input: { sessionID: string; messageID: string }) => {
       const prev = prompt.current().slice()
-      const last = info()?.revert
       const value = draft(input.messageID)
-      batch(() => {
-        roll(input.sessionID, { messageID: input.messageID })
-        prompt.set(value)
-      })
+      prompt.set(value)
       await halt(input.sessionID)
         .then(() => sdk().client.session.revert(input))
         .then((result) => {
           if (result.data) merge(result.data)
         })
         .catch((err) => {
-          batch(() => {
-            roll(input.sessionID, last)
-            prompt.set(prev)
-          })
+          prompt.set(prev)
           fail(err)
         })
     },
@@ -1369,25 +1412,33 @@ export default function Page() {
       const sessionID = params.id
       if (!sessionID) return
 
-      const next = userMessages().find((item) => item.id > id)
-      const prev = prompt.current().slice()
-      const last = info()?.revert
+      const preview =
+        revertPreview() ??
+        (await sdk()
+          .client.session.revertPreview({ sessionID })
+          .then((result) => result.data ?? undefined))
+      if (info()?.revert?.messageID && !preview) throw new Error("Failed to load revert preview")
 
-      batch(() => {
-        roll(sessionID, next ? { messageID: next.id } : undefined)
-        if (next) {
-          prompt.set(draft(next.id))
-          return
-        }
-        prompt.reset()
-      })
+      const next = (() => {
+        const items = preview?.items
+        if (!items) return undefined
+        const index = items.findIndex((item) => item.id === id)
+        if (index === -1) throw new Error("Restore target missing from revert preview")
+        return items[index + 1]?.id
+      })()
+      const prev = prompt.current().slice()
+      const nextDraft = next ? await loadPromptDraft(sessionID, next).catch(() => undefined) : undefined
+      if (next && !nextDraft) throw new Error("Failed to load next restore draft")
+
+      if (next) prompt.set(nextDraft ?? [])
+      else prompt.reset()
 
       const task = !next
         ? halt(sessionID).then(() => sdk().client.session.unrevert({ sessionID }))
         : halt(sessionID).then(() =>
             sdk().client.session.revert({
               sessionID,
-              messageID: next.id,
+              messageID: next,
             }),
           )
 
@@ -1396,10 +1447,7 @@ export default function Page() {
           if (result.data) merge(result.data)
         })
         .catch((err) => {
-          batch(() => {
-            roll(sessionID, last)
-            prompt.set(prev)
-          })
+          prompt.set(prev)
           fail(err)
         })
     },
@@ -1419,10 +1467,14 @@ export default function Page() {
   }
 
   const rolled = createMemo(() => {
+    const items = revertPreview()?.items
+    if (items) return items
     const id = revertMessageID()
     if (!id) return []
+    const boundary = messages().find((item) => item.id === id)
+    if (!boundary) return []
     return userMessages()
-      .filter((item) => item.id >= id)
+      .filter((item) => !messageBefore(item, boundary))
       .map((item) => ({ id: item.id, text: line(item.id) }))
   })
 

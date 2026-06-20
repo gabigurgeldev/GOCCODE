@@ -84,9 +84,15 @@ function json<T>(response: HttpClientResponse.HttpClientResponse) {
   return response.json.pipe(Effect.map((body) => body as T))
 }
 
+function linkParam(link: string | undefined, rel: "prev" | "next", name: string) {
+  const match = new RegExp(`<([^>]+)>;\\s*rel="${rel}"`).exec(link ?? "")
+  if (!match) return undefined
+  return new URL(match[1]).searchParams.get(name) ?? undefined
+}
+
 describe("session messages endpoint", () => {
   it.instance(
-    "returns cursor headers for older pages",
+    "returns bidirectional cursor headers",
     withoutWatcher(
       Effect.gen(function* () {
         const session = yield* sessionScoped
@@ -104,6 +110,21 @@ describe("session messages endpoint", () => {
         expect(b.status).toBe(200)
         const bBody = yield* json<SessionV1.WithParts[]>(b)
         expect(bBody.map((item) => item.info.id)).toEqual(ids.slice(-4, -2))
+        expect(b.headers["link"]).toContain('rel="next"')
+        expect(b.headers["link"]).toContain('rel="prev"')
+
+        const after = linkParam(b.headers["link"], "prev", "after")
+        expect(after).toBeTruthy()
+        const c = yield* request(`/session/${session.id}/message?limit=2&after=${encodeURIComponent(after!)}`)
+        expect(c.status).toBe(200)
+        const cBody = yield* json<SessionV1.WithParts[]>(c)
+        expect(cBody.map((item) => item.info.id)).toEqual(ids.slice(-2))
+
+        const oldest = yield* request(`/session/${session.id}/message?limit=2&oldest=true`)
+        expect(oldest.status).toBe(200)
+        const oldestBody = yield* json<SessionV1.WithParts[]>(oldest)
+        expect(oldestBody.map((item) => item.info.id)).toEqual(ids.slice(0, 2))
+        expect(oldest.headers["link"]).toContain('rel="prev"')
       }),
     ),
     { git: true },

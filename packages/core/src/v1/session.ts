@@ -495,10 +495,12 @@ export type Info = User | Assistant
 export const WithParts = Schema.Struct({
   info: Info,
   parts: Schema.Array(Part),
+  cursor: optionalOmitUndefined(Schema.String),
 })
 export type WithParts = {
   info: Info
   parts: Part[]
+  cursor?: string
 }
 
 const options = {
@@ -601,6 +603,7 @@ export const Event = {
     schema: {
       sessionID: SessionSchema.ID,
       info: Info,
+      cursor: optionalOmitUndefined(Schema.String),
     },
   }),
   MessageRemoved: EventV2.define({
