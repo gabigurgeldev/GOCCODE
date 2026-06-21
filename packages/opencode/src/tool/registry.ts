@@ -278,13 +278,17 @@ export const layer = Layer.effect(
 
         return true
       })
-      const available = new Set(filtered.map((tool) => tool.id))
+      const disabled = Permission.disabled(
+        filtered.map((tool) => tool.id),
+        input.agent.permission,
+      )
+      const available = new Set(filtered.map((tool) => tool.id).filter((id) => !disabled.has(id)))
 
       return yield* Effect.forEach(
         filtered,
         Effect.fnUntraced(function* (tool: Tool.Def) {
           const output = {
-            description: tool.description,
+            description: describeAvailableTools(tool.id, tool.description, available),
             parameters: tool.parameters,
             jsonSchema: tool.jsonSchema,
           }
