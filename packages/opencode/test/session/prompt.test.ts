@@ -1,3 +1,4 @@
+import { readFileSync } from "fs"
 import { NodeFileSystem } from "@effect/platform-node"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -5,7 +6,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { eq } from "drizzle-orm"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { FetchHttpClient } from "effect/unstable/http"
-import { expect } from "bun:test"
+import { expect, test } from "bun:test"
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer } from "effect"
 import path from "path"
 import { fileURLToPath, pathToFileURL } from "url"
@@ -2326,3 +2327,44 @@ noLLMServer.instance(
     }),
   30_000,
 )
+
+test("session/prompt: source assembles system array with env at tail for cache stability", () => {
+  // Enforce that the assembled `system` array in runLoop puts the volatile
+  // env block (cwd, datetime, platform, model id) at the END so byte 0 of
+  // the system payload is invariant across sessions, days, and users.
+  // This enables exact-prefix cache reuse on every provider opencode targets.
+  // Related: anomalyco/opencode#20110, anomalyco/opencode#5224.
+  const source = readFileSync(
+    path.resolve(__dirname, "../../src/session/prompt.ts"),
+    "utf8",
+  )
+  const match = source.match(
+    /const system = \[\.\.\.(\w+),\s*\.\.\.\(skills \? \[skills\] : \[\]\),\s*\.\.\.(\w+)\]/,
+  )
+  expect(match).not.toBeNull()
+  expect(match![1]).toBe("instructions")
+  expect(match![2]).toBe("env")
+})
+
+test("session/prompt: env block leads with \\n so the skills/env seam is a blank line", () => {
+  // The env block string returned by SystemPrompt.environment() must start
+  // with "\n" so that when request.ts joins the system array with "\n", the
+  // seam between </available_skills> and the env preamble becomes "\n\n"
+  // (a blank line). This makes the byte sequence at the boundary canonical
+  // and stable, enabling downstream prefix-cache hit rate to match what the
+  // LiteLLM opencode_reorder hook previously achieved server-side.
+  //
+  // We assert on the source of system.ts: the template-literal that opens
+  // the environment block must start with "\n" (a leading newline).
+  // Related: anomalyco/opencode#20110, anomalyco/opencode#5224.
+  const source = readFileSync(
+    path.resolve(__dirname, "../../src/session/system.ts"),
+    "utf8",
+  )
+  // The environment() function builds the env string via a .join("\n") on an
+  // array. The first element of that array must be `"\nYou are powered by..."
+  // (i.e. the literal starts with a newline escape or a backtick-newline).
+  // We match the template literal opening that starts the env block string.
+  const match = source.match(/`\\nYou are powered by the model/)
+  expect(match).not.toBeNull()
+})
