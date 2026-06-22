@@ -118,6 +118,7 @@ function initError(providerID: ProviderV2.ID) {
 
 export interface Interface {
   readonly language: (model: ModelV2.Info) => Effect.Effect<LanguageModelV3, InitError>
+  readonly evict: (model: { providerID: ProviderV2.ID; id: string }) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/v2/AISDK") {}
@@ -129,9 +130,33 @@ export const layer = Layer.effect(
     const languages = new Map<string, LanguageModelV3>()
     const sdks = new Map<string, SDK>()
 
+    function buildLanguageKey(model: ModelV2.Info) {
+      // \x00 as separator: assumes ProviderV2.ID and ModelV2.ID never contain null bytes
+      // (branded types do not enforce this at runtime). If that assumption ever breaks,
+      // the prefix match could cross model boundaries.
+      return `${model.providerID}\x00${model.id}\x00${model.request.variant ?? "default"}`
+    }
+
     return Service.of({
+      evict: Effect.fn("AISDK.evict")(function* (model) {
+        // Language keys are `${providerID}/${modelID}/${variant}`. Use a separator-aware
+        // prefix so a providerID containing "/" cannot extend the match into a different
+        // model's subtree.
+        const langPrefix = `${model.providerID}\x00${model.id}\x00`
+        for (const key of [...languages.keys()]) {
+          if (key.startsWith(langPrefix)) languages.delete(key)
+        }
+        // SDK keys are JSON. Parse and compare providerID by field equality to avoid
+        // injection via crafted providerID values. All models for a provider share the
+        // same STS credentials, so provider-wide SDK eviction is correct here.
+        for (const key of [...sdks.keys()]) {
+          try {
+            if ((JSON.parse(key) as { providerID?: string }).providerID === model.providerID) sdks.delete(key)
+          } catch {}
+        }
+      }),
       language: Effect.fn("AISDK.language")(function* (model) {
-        const key = `${model.providerID}/${model.id}/${model.request.variant ?? "default"}`
+        const key = buildLanguageKey(model)
         const existing = languages.get(key)
         if (existing) return existing
         if (model.api.type !== "aisdk")
@@ -141,11 +166,9 @@ export const layer = Layer.effect(
           })
 
         const options = prepareOptions(model, model.api.package)
-        const sdkKey = JSON.stringify({
-          providerID: model.providerID,
-          api: model.api,
-          options,
-        })
+        const sdkKey = JSON.stringify({ providerID: model.providerID, api: model.api, options }, (_, v) =>
+          typeof v === "function" ? undefined : v,
+        )
         const sdk =
           sdks.get(sdkKey) ??
           (yield* plugin
