@@ -58,6 +58,8 @@ export const WriteTool = Tool.define(
             metadata: {
               filepath,
               diff,
+              oldString: contentOld,
+              newString: contentNew,
             },
           })
 
@@ -95,6 +97,8 @@ export const WriteTool = Tool.define(
               diagnostics,
               filepath,
               exists: exists,
+              oldString: contentOld,
+              newString: contentNew,
             },
             output,
           }
