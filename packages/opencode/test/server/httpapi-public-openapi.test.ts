@@ -8,6 +8,7 @@ type OpenApiSchema = {
   readonly anyOf?: ReadonlyArray<OpenApiSchema>
   readonly type?: string
   readonly enum?: readonly unknown[]
+  readonly items?: OpenApiSchema
   readonly properties?: Record<string, OpenApiSchema>
   readonly required?: readonly string[]
 }
@@ -61,6 +62,20 @@ function componentNames(response: OpenApiResponse | undefined) {
   return [
     ...new Set([schema, ...(schema.anyOf ?? [])].flatMap((item) => (item.$ref ? [componentName(item.$ref)] : []))),
   ]
+}
+
+function nonNull(schema: OpenApiSchema | undefined) {
+  return schema?.anyOf?.find((item) => item.type !== "null") ?? schema
+}
+
+function isNullable(schema: OpenApiSchema | undefined) {
+  return Boolean(schema?.anyOf?.some((item) => item.type === "null"))
+}
+
+function resolveSchema(spec: OpenApiSpec, schema: OpenApiSchema | undefined): OpenApiSchema | undefined {
+  const ref = schema?.$ref
+  if (!ref) return schema
+  return spec.components.schemas[componentName(ref)]
 }
 
 function isBuiltInEndpointError(name: string) {
@@ -187,6 +202,35 @@ describe("PublicApi OpenAPI v2 errors", () => {
     expect(componentName(responseRef(spec.paths["/api/provider/{providerID}"]?.get?.responses?.["503"]) ?? "")).toBe(
       "ServiceUnavailableError",
     )
+  })
+
+  test("documents usage response shape and removed OAuth follow-up API", () => {
+    const spec = OpenApi.fromApi(PublicApi) as OpenApiSpec
+
+    expect(spec.paths["/usage"]?.get).toBeDefined()
+    expect(spec.paths["/provider/{providerID}/oauth/followup/authorize"]).toBeUndefined()
+    expect(spec.paths["/provider/{providerID}/oauth/followup/callback"]).toBeUndefined()
+    expect(spec.components.schemas.ProviderAuthAuthorization?.properties?.followup).toBeUndefined()
+    expect(spec.components.schemas.ProviderAuthFollowupAuthorization).toBeUndefined()
+    expect(spec.components.schemas.ProviderAuthApiError?.properties?.name?.enum).not.toContain(
+      "ProviderAuthOauthFollowupMissing",
+    )
+
+    const result = resolveSchema(spec, spec.components.schemas.UsageResponse?.properties?.results?.items)
+    expect(result?.required).toContain("provider")
+    expect(result?.required).toContain("displayName")
+    expect(result?.required).toContain("status")
+    expect(result?.required).toContain("snapshot")
+    expect(result?.properties?.status?.enum).toEqual(["ok", "stale", "unavailable", "unauthenticated", "unsupported"])
+
+    const snapshot = nonNull(result?.properties?.snapshot)
+    const window = snapshot?.properties?.windows?.items
+    expect(window?.required).toEqual(["id", "label", "usedPercent", "windowMinutes", "resetsAt"])
+    expect(window?.properties?.id?.type).toBe("string")
+    expect(window?.properties?.label?.type).toBe("string")
+    expect(window?.properties?.usedPercent?.type).toBe("number")
+    expect(isNullable(window?.properties?.windowMinutes)).toBe(true)
+    expect(isNullable(window?.properties?.resetsAt)).toBe(true)
   })
 
   test("documents v2 session not-found errors", () => {
