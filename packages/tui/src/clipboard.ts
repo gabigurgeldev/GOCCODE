@@ -66,6 +66,14 @@ export async function read() {
       Buffer.alloc(0),
     )
     if (x11.length) return { data: x11.toString("base64"), mime: "image/png" }
+
+    // Wayland text read — wl-paste without -t returns text content.
+    // This must come before the clipboardy fallback because clipboardy
+    // uses xsel on Linux, which is not available on Wayland systems.
+    if (process.env.WAYLAND_DISPLAY) {
+      const waylandText = await command("wl-paste", ["-n", "--no-newline"]).catch(() => Buffer.alloc(0))
+      if (waylandText.length) return { data: waylandText.toString(), mime: "text/plain" }
+    }
   }
 
   const { default: clipboardy } = await import("clipboardy")
