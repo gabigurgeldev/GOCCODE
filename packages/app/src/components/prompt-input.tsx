@@ -1385,7 +1385,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
 
   const designPlaceholder = () => {
     if (store.mode === "shell") return placeholder()
-    return "Ask anything, / for commands, @ for context..."
+    return language.t("prompt.placeholder.simple")
   }
 
   const modelControlState = createMemo<ComposerModelControlState>(() => ({
