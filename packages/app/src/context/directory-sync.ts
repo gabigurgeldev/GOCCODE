@@ -358,7 +358,7 @@ export const createDirSyncContext = (
         })
       })
       .catch((error) => {
-        if (isNotFound(error) && !tracked(input.directory, input.sessionID)) return
+        if (isNotFound(error)) return
         throw error
       })
       .finally(() => {
@@ -490,7 +490,7 @@ export const createDirSyncContext = (
                     )
                   })
                   .catch((error) => {
-                    if (isNotFound(error) && !tracked(directory, sessionID)) return
+                    if (isNotFound(error)) return
                     throw error
                   })
 
