@@ -6,7 +6,7 @@ import { createStore, type SetStoreFunction } from "solid-js/store"
 import type { FileSelection } from "@/context/file"
 import { Persist, persisted } from "@/utils/persist"
 import { useServerSDK } from "./server-sdk"
-import type { ServerScope } from "@/utils/server-scope"
+import { ScopedKey, type ServerScope } from "@/utils/server-scope"
 
 interface PartBase {
   content: string
@@ -162,16 +162,37 @@ type PromptStore = {
   }
 }
 
-type Scope = { draftID: string } | { dir: string; id?: string }
-
-function scopeKey(scope: Scope) {
-  if ("draftID" in scope) return `draft:${scope.draftID}`
-  return `${scope.dir}:${scope.id ?? WORKSPACE_KEY}`
-}
+export type Scope = { draftID: string } | { dir: string; id?: string }
 
 type PromptCacheEntry = {
   value: PromptSession
   dispose: VoidFunction
+}
+
+type PromptReady = (() => boolean) & { promise: Promise<unknown> | undefined }
+
+export const getPromptSessionCacheKey = (serverScope: ServerScope, scope: Scope) => {
+  if ("draftID" in scope) return `draft:${scope.draftID}`
+  return ScopedKey.from(serverScope, scope.dir, scope.id ?? WORKSPACE_KEY)
+}
+
+export const isPromptSessionReady = (session: { ready: () => boolean }) => session.ready()
+
+export function createPromptRouteScope(input: { draftId?: string; dir?: string; id?: string }) {
+  if (input.draftId) return { draftID: input.draftId }
+  if (input.dir) return { dir: input.dir, id: input.id }
+  return undefined
+}
+
+export function createPromptReady(input: () => { ready: PromptReady }): PromptReady {
+  const ready = (() => isPromptSessionReady(input())) as PromptReady
+  Object.defineProperty(ready, "promise", {
+    enumerable: true,
+    get() {
+      return input().ready.promise
+    },
+  })
+  return ready
 }
 
 function promptTarget(serverScope: ServerScope, scope: Scope) {
@@ -244,9 +265,9 @@ function createPromptStateValue(store: PromptStore, setStore: SetStoreFunction<P
 
 export function createPromptState() {
   const [store, setStore] = createStore<PromptStore>(promptStore())
-  const ready = Object.assign(() => true, { promise: Promise.resolve(true) })
+  const ready = Object.assign(() => true, { promise: Promise.resolve(true) }) as PromptReady
   return {
-    ready: () => ready,
+    ready,
     ...createPromptStateValue(store, setStore),
   }
 }
@@ -281,7 +302,7 @@ export const { use: usePrompt, provider: PromptProvider } = createSimpleContext(
 
     const owner = getOwner()
     const load = (scope: Scope) => {
-      const key = scopeKey(scope)
+      const key = getPromptSessionCacheKey(serverSDK().scope, scope)
       const existing = cache.get(key)
       if (existing) {
         cache.delete(key)
@@ -302,13 +323,17 @@ export const { use: usePrompt, provider: PromptProvider } = createSimpleContext(
       return entry.value
     }
 
-    const session = createMemo(() =>
-      load(search.draftId ? { draftID: search.draftId } : { dir: params.dir!, id: params.id }),
-    )
+    const fallback = createPromptState()
+    const session = createMemo(() => {
+      const scope = createPromptRouteScope({ draftId: search.draftId, dir: params.dir, id: params.id })
+      if (scope) return load(scope)
+      return fallback
+    })
     const pick = (scope?: Scope) => (scope ? load(scope) : session())
+    const ready = createPromptReady(session)
 
     return {
-      ready: () => session().ready,
+      ready,
       current: () => session().current(),
       cursor: () => session().cursor(),
       dirty: () => session().dirty(),
