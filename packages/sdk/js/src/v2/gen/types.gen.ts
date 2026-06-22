@@ -77,6 +77,12 @@ export type Event =
   | EventMcpBrowserOpenFailed
   | EventCommandExecuted
   | EventProjectUpdated
+  | EventInterruptRequested
+  | EventInterruptConsumed
+  | EventInterruptTerminal
+  | EventMessagingSent
+  | EventMessagingReplied
+  | EventMessagingRejected
   | EventSessionStatus
   | EventSessionIdle
   | EventQuestionAsked
@@ -1516,6 +1522,58 @@ export type GlobalEvent = {
       }
     | {
         id: string
+        type: "interrupt.requested"
+        properties: {
+          sessionID: string
+          intent: "steer" | "cancel"
+          reason: string
+          origin: "user" | "parent"
+        }
+      }
+    | {
+        id: string
+        type: "interrupt.consumed"
+        properties: {
+          sessionID: string
+          intent: "steer" | "cancel"
+        }
+      }
+    | {
+        id: string
+        type: "interrupt.terminal"
+        properties: {
+          sessionID: string
+          reason: string
+        }
+      }
+    | {
+        id: string
+        type: "messaging.sent"
+        properties: {
+          childSessionID: string
+          parentSessionID: string
+          body: string
+          expectReply: boolean
+        }
+      }
+    | {
+        id: string
+        type: "messaging.replied"
+        properties: {
+          childSessionID: string
+          parentSessionID: string
+          body: string
+        }
+      }
+    | {
+        id: string
+        type: "messaging.rejected"
+        properties: {
+          childSessionID: string
+        }
+      }
+    | {
+        id: string
         type: "session.status"
         properties: {
           sessionID: string
@@ -1698,6 +1756,8 @@ export type PermissionConfig =
       external_directory?: PermissionRuleConfig
       todowrite?: PermissionActionConfig
       question?: PermissionActionConfig
+      interrupt?: PermissionActionConfig
+      message?: PermissionActionConfig
       webfetch?: PermissionActionConfig
       websearch?: PermissionActionConfig
       lsp?: PermissionRuleConfig
@@ -2043,6 +2103,7 @@ export type Config = {
     primary_tools?: Array<string>
     continue_loop_on_deny?: boolean
     mcp_timeout?: number
+    subagent_interrupt?: boolean
     policies?: Array<ConfigV2ExperimentalPolicy>
   }
 }
@@ -5018,6 +5079,64 @@ export type EventProjectUpdated = {
       initialized?: number
     }
     sandboxes: Array<string>
+  }
+}
+
+export type EventInterruptRequested = {
+  id: string
+  type: "interrupt.requested"
+  properties: {
+    sessionID: string
+    intent: "steer" | "cancel"
+    reason: string
+    origin: "user" | "parent"
+  }
+}
+
+export type EventInterruptConsumed = {
+  id: string
+  type: "interrupt.consumed"
+  properties: {
+    sessionID: string
+    intent: "steer" | "cancel"
+  }
+}
+
+export type EventInterruptTerminal = {
+  id: string
+  type: "interrupt.terminal"
+  properties: {
+    sessionID: string
+    reason: string
+  }
+}
+
+export type EventMessagingSent = {
+  id: string
+  type: "messaging.sent"
+  properties: {
+    childSessionID: string
+    parentSessionID: string
+    body: string
+    expectReply: boolean
+  }
+}
+
+export type EventMessagingReplied = {
+  id: string
+  type: "messaging.replied"
+  properties: {
+    childSessionID: string
+    parentSessionID: string
+    body: string
+  }
+}
+
+export type EventMessagingRejected = {
+  id: string
+  type: "messaging.rejected"
+  properties: {
+    childSessionID: string
   }
 }
 
@@ -8056,6 +8175,39 @@ export type SessionAbortResponses = {
 }
 
 export type SessionAbortResponse = SessionAbortResponses[keyof SessionAbortResponses]
+
+export type SessionInterruptData = {
+  body?: {
+    intent: "steer" | "cancel" | "abort"
+    reason: string
+  }
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/interrupt"
+}
+
+export type SessionInterruptErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+}
+
+export type SessionInterruptError = SessionInterruptErrors[keyof SessionInterruptErrors]
+
+export type SessionInterruptResponses = {
+  /**
+   * Interrupt requested
+   */
+  200: boolean
+}
+
+export type SessionInterruptResponse = SessionInterruptResponses[keyof SessionInterruptResponses]
 
 export type SessionInitData = {
   body?: {
