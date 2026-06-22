@@ -313,6 +313,16 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             match.state.content = [...event.data.content]
           })
           break
+        case "session.next.tool.progress.report":
+          message.update(event.properties.sessionID, (draft) => {
+            const match = message.latestTool(
+              message.assistant(draft, event.properties.assistantMessageID),
+              event.properties.callID,
+            )
+            if (match?.state.status !== "running") return
+            match.state.structured = event.properties.structured
+          })
+          break
         case "session.next.tool.success":
           message.update(event.data.sessionID, (draft) => {
             const match = message.latestTool(message.assistant(draft, event.data.assistantMessageID), event.data.callID)
