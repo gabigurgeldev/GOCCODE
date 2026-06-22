@@ -13,6 +13,8 @@ import {
   ListRootsRequestSchema,
   type LoggingMessageNotification,
   LoggingMessageNotificationSchema,
+  ResourceListChangedNotificationSchema,
+  ResourceUpdatedNotificationSchema,
   type Tool as MCPToolDef,
   ToolListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js"
@@ -66,6 +68,21 @@ export const ToolsChanged = EventV2.define({
   },
 })
 
+export const ResourcesChanged = EventV2.define({
+  type: "mcp.resources.changed",
+  schema: {
+    server: Schema.String,
+  },
+})
+
+export const ResourceUpdated = EventV2.define({
+  type: "mcp.resource.updated",
+  schema: {
+    server: Schema.String,
+    uri: Schema.String,
+  },
+})
+
 export const BrowserOpenFailed = EventV2.define({
   type: "mcp.browser.open.failed",
   schema: {
@@ -83,6 +100,7 @@ export class NotFoundError extends Schema.TaggedErrorClass<NotFoundError>()("MCP
 }) {}
 
 type MCPClient = Client
+type CompleteParams = Parameters<MCPClient["complete"]>[0]
 
 function createClient(directory: string) {
   const client = new Client({ name: "opencode", version: InstallationVersion }, CLIENT_OPTIONS)
@@ -125,6 +143,7 @@ const pendingOAuthTransports = new Map<string, TransportWithAuth>()
 // Prompt cache types
 type PromptInfo = Awaited<ReturnType<MCPClient["listPrompts"]>>["prompts"][number]
 type ResourceInfo = Awaited<ReturnType<MCPClient["listResources"]>>["resources"][number]
+type ResourceTemplateInfo = Awaited<ReturnType<MCPClient["listResourceTemplates"]>>["resourceTemplates"][number]
 type McpEntry = NonNullable<ConfigV1.Info["mcp"]>[string]
 
 function isMcpConfigured(entry: McpEntry): entry is ConfigMCPV1.Info {
@@ -154,6 +173,7 @@ interface State {
   status: Record<string, Status>
   clients: Record<string, MCPClient>
   defs: Record<string, MCPToolDef[]>
+  resourceSubscriptions: Record<string, Set<string>>
 }
 
 export interface Interface {
@@ -162,6 +182,7 @@ export interface Interface {
   readonly tools: () => Effect.Effect<Record<string, Tool>>
   readonly prompts: () => Effect.Effect<Record<string, PromptInfo & { client: string }>>
   readonly resources: () => Effect.Effect<Record<string, ResourceInfo & { client: string }>>
+  readonly resourceTemplates: () => Effect.Effect<Record<string, ResourceTemplateInfo & { client: string }>>
   readonly add: (name: string, mcp: ConfigMCPV1.Info) => Effect.Effect<{ status: Record<string, Status> | Status }>
   readonly connect: (name: string) => Effect.Effect<void, NotFoundError>
   readonly disconnect: (name: string) => Effect.Effect<void, NotFoundError>
@@ -174,6 +195,14 @@ export interface Interface {
     clientName: string,
     resourceUri: string,
   ) => Effect.Effect<Awaited<ReturnType<MCPClient["readResource"]>> | undefined>
+  readonly complete: (
+    clientName: string,
+    ref: CompleteParams["ref"],
+    argument: CompleteParams["argument"],
+    context?: CompleteParams["context"],
+  ) => Effect.Effect<Awaited<ReturnType<MCPClient["complete"]>> | undefined>
+  readonly subscribeResource: (clientName: string, resourceUri: string) => Effect.Effect<void>
+  readonly unsubscribeResource: (clientName: string, resourceUri: string) => Effect.Effect<void>
   readonly startAuth: (
     mcpName: string,
   ) => Effect.Effect<{ authorizationUrl: string; oauthState: string }, NotFoundError>
@@ -426,6 +455,7 @@ export const layer = Layer.effect(
         if (s.clients[name] !== client) return
         delete s.clients[name]
         delete s.defs[name]
+        delete s.resourceSubscriptions[name]
         s.status[name] = { status: "failed", error: "Connection closed" }
         bridge.fork(
           Effect.logWarning("MCP connection closed", { server: name }).pipe(
@@ -439,17 +469,33 @@ export const layer = Layer.effect(
         bridge.promise(serverLog(name, notification.params)),
       )
 
-      if (!client.getServerCapabilities()?.tools) return
-      client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
-        if (s.clients[name] !== client || s.status[name]?.status !== "connected") return
+      const capabilities = client.getServerCapabilities()
+      if (capabilities?.resources) {
+        client.setNotificationHandler(ResourceListChangedNotificationSchema, async () => {
+          if (s.clients[name] !== client || s.status[name]?.status !== "connected") return
+          await bridge.promise(events.publish(ResourcesChanged, { server: name }).pipe(Effect.ignore))
+        })
+        if (capabilities.resources.subscribe) {
+          client.setNotificationHandler(ResourceUpdatedNotificationSchema, async (notification) => {
+            if (s.clients[name] !== client || s.status[name]?.status !== "connected") return
+            await bridge.promise(
+              events.publish(ResourceUpdated, { server: name, uri: notification.params.uri }).pipe(Effect.ignore),
+            )
+          })
+        }
+      }
+      if (capabilities?.tools) {
+        client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
+          if (s.clients[name] !== client || s.status[name]?.status !== "connected") return
 
-        const listed = await bridge.promise(McpCatalog.defs(client, timeout))
-        if (!listed) return
-        if (s.clients[name] !== client || s.status[name]?.status !== "connected") return
+          const listed = await bridge.promise(McpCatalog.defs(client, timeout))
+          if (!listed) return
+          if (s.clients[name] !== client || s.status[name]?.status !== "connected") return
 
-        s.defs[name] = listed
-        await bridge.promise(events.publish(ToolsChanged, { server: name }).pipe(Effect.ignore))
-      })
+          s.defs[name] = listed
+          await bridge.promise(events.publish(ToolsChanged, { server: name }).pipe(Effect.ignore))
+        })
+      }
     }
 
     function serverLog(name: string, params: LoggingMessageNotification["params"]) {
@@ -480,6 +526,7 @@ export const layer = Layer.effect(
           status: {},
           clients: {},
           defs: {},
+          resourceSubscriptions: {},
         }
 
         yield* Effect.forEach(
@@ -501,6 +548,7 @@ export const layer = Layer.effect(
               if (result.mcpClient) {
                 s.clients[key] = result.mcpClient
                 s.defs[key] = result.defs!
+                s.resourceSubscriptions[key] = new Set()
                 watch(s, key, result.mcpClient, bridge, mcp.timeout)
               }
             }),
@@ -512,6 +560,7 @@ export const layer = Layer.effect(
             const clients = Object.values(s.clients)
             s.clients = {}
             s.defs = {}
+            s.resourceSubscriptions = {}
             yield* Effect.forEach(
               clients,
               (client) =>
@@ -541,6 +590,7 @@ export const layer = Layer.effect(
       const client = s.clients[name]
       delete s.clients[name]
       delete s.defs[name]
+      delete s.resourceSubscriptions[name]
       if (!client) return Effect.void
       return Effect.tryPromise(() => client.close()).pipe(Effect.ignore)
     }
@@ -557,6 +607,7 @@ export const layer = Layer.effect(
       s.status[name] = { status: "connected" }
       s.clients[name] = client
       s.defs[name] = listed
+      s.resourceSubscriptions[name] = new Set()
       watch(s, name, client, bridge, timeout)
       if (previous) yield* Effect.tryPromise(() => previous.close()).pipe(Effect.ignore)
       return s.status[name]
@@ -679,6 +730,14 @@ export const layer = Layer.effect(
       return yield* collectFromConnected(yield* InstanceState.get(state), McpCatalog.resources, "resources")
     })
 
+    const resourceTemplates = Effect.fn("MCP.resourceTemplates")(function* () {
+      return yield* collectFromConnected(
+        yield* InstanceState.get(state),
+        McpCatalog.resourceTemplates,
+        "resource templates",
+      )
+    })
+
     const withClient = Effect.fnUntraced(function* <A>(
       clientName: string,
       fn: (client: MCPClient, timeout?: number) => Promise<A>,
@@ -720,13 +779,70 @@ export const layer = Layer.effect(
       )
     })
 
+    const subscribeResource = Effect.fn("MCP.subscribeResource")(function* (clientName: string, resourceUri: string) {
+      const s = yield* InstanceState.get(state)
+      if (s.resourceSubscriptions[clientName]?.has(resourceUri)) return
+
+      const result = yield* withClient(
+        clientName,
+        async (client, timeout) => {
+          if (!client.getServerCapabilities()?.resources?.subscribe) return false
+          await client.subscribeResource({ uri: resourceUri }, { timeout })
+          return true
+        },
+        "subscribeResource",
+        { resourceUri },
+      )
+      if (result) (s.resourceSubscriptions[clientName] ??= new Set()).add(resourceUri)
+    })
+
     const readResource = Effect.fn("MCP.readResource")(function* (clientName: string, resourceUri: string) {
-      return yield* withClient(
+      const result = yield* withClient(
         clientName,
         (client, timeout) => client.readResource({ uri: resourceUri }, { timeout }),
         "readResource",
         { resourceUri },
       )
+      if (result) yield* subscribeResource(clientName, resourceUri).pipe(Effect.ignore)
+      return result
+    })
+
+    const complete = Effect.fn("MCP.complete")(function* (
+      clientName: string,
+      ref: CompleteParams["ref"],
+      argument: CompleteParams["argument"],
+      context?: CompleteParams["context"],
+    ) {
+      return yield* withClient(
+        clientName,
+        (client, timeout) => {
+          if (!client.getServerCapabilities()?.completions) return Promise.resolve(undefined)
+          return client.complete(context === undefined ? { ref, argument } : { ref, argument, context }, { timeout })
+        },
+        "complete",
+        { ref, argumentName: argument.name },
+      )
+    })
+
+    const unsubscribeResource = Effect.fn("MCP.unsubscribeResource")(function* (
+      clientName: string,
+      resourceUri: string,
+    ) {
+      const s = yield* InstanceState.get(state)
+      const subscribed = s.resourceSubscriptions[clientName]
+      if (!subscribed?.has(resourceUri)) return
+
+      const result = yield* withClient(
+        clientName,
+        async (client, timeout) => {
+          if (!client.getServerCapabilities()?.resources?.subscribe) return false
+          await client.unsubscribeResource({ uri: resourceUri }, { timeout })
+          return true
+        },
+        "unsubscribeResource",
+        { resourceUri },
+      )
+      if (result) subscribed.delete(resourceUri)
     })
 
     const getMcpConfig = Effect.fnUntraced(function* (mcpName: string) {
@@ -920,11 +1036,15 @@ export const layer = Layer.effect(
       tools,
       prompts,
       resources,
+      resourceTemplates,
       add,
       connect,
       disconnect,
       getPrompt,
       readResource,
+      complete,
+      subscribeResource,
+      unsubscribeResource,
       startAuth,
       authenticate,
       finishAuth,

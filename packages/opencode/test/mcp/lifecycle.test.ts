@@ -1,31 +1,51 @@
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { expect, mock, beforeEach } from "bun:test"
-import { ListRootsRequestSchema, ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js"
-import { Cause, Effect, Exit } from "effect"
+import {
+  ListRootsRequestSchema,
+  ResourceListChangedNotificationSchema,
+  ResourceUpdatedNotificationSchema,
+  ToolListChangedNotificationSchema,
+} from "@modelcontextprotocol/sdk/types.js"
+import { Cause, Deferred, Effect, Exit } from "effect"
+import { GlobalBus } from "@/bus/global"
 import type { MCP as MCPNS } from "../../src/mcp/index"
-import { testEffect } from "../lib/effect"
+import { awaitWithTimeout, testEffect } from "../lib/effect"
 import { TestInstance } from "../fixture/fixture"
 
 // --- Mock infrastructure ---
 
 // Per-client state for controlling mock behavior
 interface MockClientState {
-  capabilities: { tools?: object; prompts?: object; resources?: object }
+  capabilities: { tools?: object; prompts?: object; resources?: object; completions?: object }
   capabilitiesShouldThrow: boolean
   tools: Array<{ name: string; description?: string; inputSchema: object; outputSchema?: object }>
   listToolsCalls: number
   listPromptsCalls: number
   listResourcesCalls: number
+  listResourceTemplatesCalls: number
+  completeCalls: number
+  readResourceCalls: number
+  subscribedResources: string[]
+  unsubscribedResources: string[]
   getPromptTimeout?: number
+  completeTimeout?: number
   readResourceTimeout?: number
+  completeRequests: Array<{
+    ref: { type: "ref/prompt"; name: string } | { type: "ref/resource"; uri: string }
+    argument: { name: string; value: string }
+    context?: { arguments?: Record<string, string> }
+  }>
   requestCalls: number
   listToolsShouldFail: boolean
   listToolsError: string
   listPromptsShouldFail: boolean
   listResourcesShouldFail: boolean
+  listResourceTemplatesShouldFail: boolean
+  completeShouldFail: boolean
   prompts: Array<{ name: string; description?: string }>
   resources: Array<{ name: string; uri: string; description?: string }>
+  resourceTemplates: Array<{ name: string; uriTemplate: string; description?: string }>
   toolPages: Record<
     string,
     {
@@ -37,6 +57,10 @@ interface MockClientState {
   resourcePages: Record<
     string,
     { resources: Array<{ name: string; uri: string; description?: string }>; nextCursor?: string }
+  >
+  resourceTemplatePages: Record<
+    string,
+    { resourceTemplates: Array<{ name: string; uriTemplate: string; description?: string }>; nextCursor?: string }
   >
   closed: boolean
   clientOptions?: { capabilities?: { roots?: { listChanged?: boolean } } }
@@ -67,16 +91,26 @@ function getOrCreateClientState(name?: string): MockClientState {
       listToolsCalls: 0,
       listPromptsCalls: 0,
       listResourcesCalls: 0,
+      listResourceTemplatesCalls: 0,
+      completeCalls: 0,
+      readResourceCalls: 0,
+      subscribedResources: [],
+      unsubscribedResources: [],
+      completeRequests: [],
       requestCalls: 0,
       listToolsShouldFail: false,
       listToolsError: "listTools failed",
       listPromptsShouldFail: false,
       listResourcesShouldFail: false,
+      listResourceTemplatesShouldFail: false,
+      completeShouldFail: false,
       prompts: [],
       resources: [],
+      resourceTemplates: [],
       toolPages: {},
       promptPages: {},
       resourcePages: {},
+      resourceTemplatePages: {},
       closed: false,
       requestHandlers: new Map(),
       notificationHandlers: new Map(),
@@ -224,14 +258,52 @@ void mock.module("@modelcontextprotocol/sdk/client/index.js", () => ({
       return { resources: this._state?.resources ?? [] }
     }
 
+    async listResourceTemplates(params?: { cursor?: string }) {
+      if (this._state) this._state.listResourceTemplatesCalls++
+      if (this._state?.listResourceTemplatesShouldFail) {
+        throw new Error("listResourceTemplates failed")
+      }
+      const page = this._state?.resourceTemplatePages[params === undefined ? "initial" : (params.cursor ?? "")]
+      if (page) return page
+      return { resourceTemplates: this._state?.resourceTemplates ?? [] }
+    }
+
+    async complete(
+      params: {
+        ref: { type: "ref/prompt"; name: string } | { type: "ref/resource"; uri: string }
+        argument: { name: string; value: string }
+        context?: { arguments?: Record<string, string> }
+      },
+      options?: { timeout?: number },
+    ) {
+      if (this._state) {
+        this._state.completeCalls++
+        this._state.completeTimeout = options?.timeout
+        this._state.completeRequests.push(params)
+      }
+      if (this._state?.completeShouldFail) {
+        throw new Error("complete failed")
+      }
+      return { completion: { values: [`${params.argument.value}-one`, `${params.argument.value}-two`], total: 2 } }
+    }
+
     async getPrompt(_params: unknown, options?: { timeout?: number }) {
       if (this._state) this._state.getPromptTimeout = options?.timeout
       return { messages: [] }
     }
 
     async readResource(params: { uri: string }, options?: { timeout?: number }) {
+      if (this._state) this._state.readResourceCalls++
       if (this._state) this._state.readResourceTimeout = options?.timeout
       return { contents: [{ uri: params.uri, text: "test" }] }
+    }
+
+    async subscribeResource(params: { uri: string }) {
+      this._state?.subscribedResources.push(params.uri)
+    }
+
+    async unsubscribeResource(params: { uri: string }) {
+      this._state?.unsubscribedResources.push(params.uri)
     }
 
     async close() {
@@ -332,7 +404,7 @@ it.instance(
 )
 
 it.instance(
-  "follows cursors when listing tools, prompts, and resources",
+  "follows cursors when listing tools, prompts, resources, and resource templates",
   () =>
     MCP.Service.use((mcp: MCPNS.Interface) =>
       Effect.gen(function* () {
@@ -353,6 +425,13 @@ it.instance(
           initial: { resources: [{ name: "resource-one", uri: "test://one" }], nextCursor: "resources-2" },
           "resources-2": { resources: [{ name: "resource-two", uri: "test://two" }] },
         }
+        serverState.resourceTemplatePages = {
+          initial: {
+            resourceTemplates: [{ name: "template-one", uriTemplate: "test://one/{id}" }],
+            nextCursor: "templates-2",
+          },
+          "templates-2": { resourceTemplates: [{ name: "template-two", uriTemplate: "test://two/{id}" }] },
+        }
 
         yield* mcp.add("paged-server", {
           type: "local",
@@ -362,9 +441,14 @@ it.instance(
         expect(Object.keys(yield* mcp.tools())).toEqual(["paged-server_tool-one", "paged-server_tool-two"])
         expect(Object.keys(yield* mcp.prompts())).toEqual(["paged-server:prompt-one", "paged-server:prompt-two"])
         expect(Object.keys(yield* mcp.resources())).toEqual(["paged-server:resource-one", "paged-server:resource-two"])
+        expect(Object.keys(yield* mcp.resourceTemplates())).toEqual([
+          "paged-server:template-one",
+          "paged-server:template-two",
+        ])
         expect(serverState.listToolsCalls).toBe(2)
         expect(serverState.listPromptsCalls).toBe(2)
         expect(serverState.listResourcesCalls).toBe(2)
+        expect(serverState.listResourceTemplatesCalls).toBe(2)
       }),
     ),
   { config: { mcp: {} } },
@@ -456,6 +540,194 @@ it.instance(
         expect(serverState.listToolsCalls).toBe(2)
       }),
     ),
+  { config: { mcp: {} } },
+)
+
+it.instance(
+  "resource list change notifications publish a resource change event",
+  () =>
+    Effect.gen(function* () {
+      const mcp = yield* MCP.Service
+      const seen = yield* Deferred.make<string>()
+      const listener = (event: { payload: { type?: string; properties?: { server?: string } } }) => {
+        if (event.payload.type === "mcp.resources.changed" && event.payload.properties?.server)
+          Deferred.doneUnsafe(seen, Effect.succeed(event.payload.properties.server))
+      }
+      yield* Effect.acquireRelease(
+        Effect.sync(() => GlobalBus.on("event", listener)),
+        () => Effect.sync(() => GlobalBus.off("event", listener)),
+      )
+
+      lastCreatedClientName = "resource-notify-server"
+      const serverState = getOrCreateClientState("resource-notify-server")
+      serverState.capabilities = { resources: {} }
+
+      yield* mcp.add("resource-notify-server", {
+        type: "local",
+        command: ["echo", "test"],
+      })
+
+      const handler = serverState.notificationHandlers.get(ResourceListChangedNotificationSchema)
+      expect(handler).toBeDefined()
+      yield* Effect.promise(() => handler?.())
+
+      expect(yield* awaitWithTimeout(Deferred.await(seen), "mcp.resources.changed event was not published")).toBe(
+        "resource-notify-server",
+      )
+    }),
+  { config: { mcp: {} } },
+)
+
+it.instance(
+  "readResource subscribes once when the server supports resource subscriptions",
+  () =>
+    MCP.Service.use((mcp: MCPNS.Interface) =>
+      Effect.gen(function* () {
+        lastCreatedClientName = "resource-subscribe-server"
+        const serverState = getOrCreateClientState("resource-subscribe-server")
+        serverState.capabilities = { resources: { subscribe: true } }
+
+        yield* mcp.add("resource-subscribe-server", {
+          type: "local",
+          command: ["echo", "test"],
+          timeout: 2500,
+        })
+
+        const first = yield* mcp.readResource("resource-subscribe-server", "docs://readme")
+        const second = yield* mcp.readResource("resource-subscribe-server", "docs://readme")
+
+        expect(first?.contents).toEqual([{ uri: "docs://readme", text: "test" }])
+        expect(second?.contents).toEqual([{ uri: "docs://readme", text: "test" }])
+        expect(serverState.subscribedResources).toEqual(["docs://readme"])
+        expect(serverState.readResourceCalls).toBe(2)
+        expect(serverState.readResourceTimeout).toBe(2500)
+      }),
+    ),
+  { config: { mcp: {}, experimental: { mcp_timeout: 5000 } } },
+)
+
+it.instance(
+  "subscribeResource exposes explicit resource subscriptions",
+  () =>
+    MCP.Service.use((mcp: MCPNS.Interface) =>
+      Effect.gen(function* () {
+        lastCreatedClientName = "resource-selected-server"
+        const serverState = getOrCreateClientState("resource-selected-server")
+        serverState.capabilities = { resources: { subscribe: true } }
+
+        yield* mcp.add("resource-selected-server", {
+          type: "local",
+          command: ["echo", "test"],
+        })
+
+        yield* mcp.subscribeResource("resource-selected-server", "docs://selected")
+        yield* mcp.readResource("resource-selected-server", "docs://selected")
+
+        expect(serverState.subscribedResources).toEqual(["docs://selected"])
+        expect(serverState.readResourceCalls).toBe(1)
+      }),
+    ),
+  { config: { mcp: {} } },
+)
+
+it.instance(
+  "readResource does not subscribe when the server does not support resource subscriptions",
+  () =>
+    MCP.Service.use((mcp: MCPNS.Interface) =>
+      Effect.gen(function* () {
+        lastCreatedClientName = "resource-read-server"
+        const serverState = getOrCreateClientState("resource-read-server")
+        serverState.capabilities = { resources: {} }
+
+        yield* mcp.add("resource-read-server", {
+          type: "local",
+          command: ["echo", "test"],
+        })
+
+        yield* mcp.readResource("resource-read-server", "docs://readme")
+
+        expect(serverState.subscribedResources).toEqual([])
+        expect(serverState.readResourceCalls).toBe(1)
+      }),
+    ),
+  { config: { mcp: {} } },
+)
+
+it.instance(
+  "unsubscribeResource unsubscribes explicit resource subscriptions",
+  () =>
+    MCP.Service.use((mcp: MCPNS.Interface) =>
+      Effect.gen(function* () {
+        lastCreatedClientName = "resource-unsubscribe-server"
+        const serverState = getOrCreateClientState("resource-unsubscribe-server")
+        serverState.capabilities = { resources: { subscribe: true } }
+
+        yield* mcp.add("resource-unsubscribe-server", {
+          type: "local",
+          command: ["echo", "test"],
+        })
+
+        yield* mcp.readResource("resource-unsubscribe-server", "docs://readme")
+        yield* mcp.unsubscribeResource("resource-unsubscribe-server", "docs://readme")
+        yield* mcp.readResource("resource-unsubscribe-server", "docs://readme")
+
+        expect(serverState.subscribedResources).toEqual(["docs://readme", "docs://readme"])
+        expect(serverState.unsubscribedResources).toEqual(["docs://readme"])
+      }),
+    ),
+  { config: { mcp: {} } },
+)
+
+it.instance(
+  "resource update notifications publish server and URI for the current client only",
+  () =>
+    Effect.gen(function* () {
+      const mcp = yield* MCP.Service
+      const seen = yield* Deferred.make<{ server: string; uri: string }>()
+      const listener = (event: { payload: { type?: string; properties?: { server?: string; uri?: string } } }) => {
+        if (
+          event.payload.type === "mcp.resource.updated" &&
+          event.payload.properties?.server &&
+          event.payload.properties.uri
+        ) {
+          Deferred.doneUnsafe(
+            seen,
+            Effect.succeed({ server: event.payload.properties.server, uri: event.payload.properties.uri }),
+          )
+        }
+      }
+      yield* Effect.acquireRelease(
+        Effect.sync(() => GlobalBus.on("event", listener)),
+        () => Effect.sync(() => GlobalBus.off("event", listener)),
+      )
+
+      lastCreatedClientName = "resource-update-server-old"
+      const oldState = getOrCreateClientState("resource-update-server-old")
+      oldState.capabilities = { resources: { subscribe: true } }
+      yield* mcp.add("resource-update-server", { type: "local", command: ["echo", "test"] })
+      const oldHandler = oldState.notificationHandlers.get(ResourceUpdatedNotificationSchema)
+
+      lastCreatedClientName = "resource-update-server-new"
+      const newState = getOrCreateClientState("resource-update-server-new")
+      newState.capabilities = { resources: { subscribe: true } }
+      yield* mcp.add("resource-update-server", { type: "local", command: ["echo", "test"] })
+      const newHandler = newState.notificationHandlers.get(ResourceUpdatedNotificationSchema)
+
+      expect(oldHandler).toBeDefined()
+      expect(newHandler).toBeDefined()
+      yield* Effect.promise(() =>
+        oldHandler!({ method: "notifications/resources/updated", params: { uri: "docs://stale" } }),
+      )
+      yield* Effect.promise(() =>
+        newHandler!({ method: "notifications/resources/updated", params: { uri: "docs://current" } }),
+      )
+
+      expect(yield* awaitWithTimeout(Deferred.await(seen), "mcp.resource.updated event was not published")).toEqual({
+        server: "resource-update-server",
+        uri: "docs://current",
+      })
+      expect(newState.readResourceCalls).toBe(0)
+    }),
   { config: { mcp: {} } },
 )
 
@@ -823,6 +1095,82 @@ it.instance(
 )
 
 it.instance(
+  "resourceTemplates() returns templates from connected resource servers",
+  () =>
+    MCP.Service.use((mcp: MCPNS.Interface) =>
+      Effect.gen(function* () {
+        lastCreatedClientName = "resource-template-server"
+        const serverState = getOrCreateClientState("resource-template-server")
+        serverState.capabilities = { resources: {} }
+        serverState.resourceTemplates = [
+          {
+            name: "repo-file",
+            uriTemplate: "repo://{owner}/{repo}/files/{path}",
+            description: "Repository file",
+          },
+        ]
+
+        yield* mcp.add("resource-template-server", {
+          type: "local",
+          command: ["echo", "test"],
+        })
+
+        const templates = yield* mcp.resourceTemplates()
+        expect(Object.keys(templates)).toEqual(["resource-template-server:repo-file"])
+        expect(templates["resource-template-server:repo-file"]?.uriTemplate).toBe("repo://{owner}/{repo}/files/{path}")
+        expect(templates["resource-template-server:repo-file"]?.client).toBe("resource-template-server")
+        expect(serverState.listResourceTemplatesCalls).toBe(1)
+      }),
+    ),
+  { config: { mcp: {} } },
+)
+
+it.instance(
+  "resourceTemplates() skips servers without resource capability",
+  () =>
+    MCP.Service.use((mcp: MCPNS.Interface) =>
+      Effect.gen(function* () {
+        lastCreatedClientName = "tool-only-template-server"
+        const serverState = getOrCreateClientState("tool-only-template-server")
+        serverState.capabilities = { tools: {} }
+        serverState.resourceTemplates = [{ name: "hidden", uriTemplate: "hidden://{id}" }]
+
+        yield* mcp.add("tool-only-template-server", {
+          type: "local",
+          command: ["echo", "test"],
+        })
+
+        expect(yield* mcp.resourceTemplates()).toEqual({})
+        expect(serverState.listResourceTemplatesCalls).toBe(0)
+      }),
+    ),
+  { config: { mcp: {} } },
+)
+
+it.instance(
+  "resourceTemplates() returns an empty catalog when listing fails",
+  () =>
+    MCP.Service.use((mcp: MCPNS.Interface) =>
+      Effect.gen(function* () {
+        lastCreatedClientName = "failing-resource-template-server"
+        const serverState = getOrCreateClientState("failing-resource-template-server")
+        serverState.capabilities = { resources: {} }
+        serverState.listResourceTemplatesShouldFail = true
+        serverState.resourceTemplates = [{ name: "hidden", uriTemplate: "hidden://{id}" }]
+
+        yield* mcp.add("failing-resource-template-server", {
+          type: "local",
+          command: ["echo", "test"],
+        })
+
+        expect(yield* mcp.resourceTemplates()).toEqual({})
+        expect(serverState.listResourceTemplatesCalls).toBe(1)
+      }),
+    ),
+  { config: { mcp: {} } },
+)
+
+it.instance(
   "uses per-server timeouts for prompt and resource requests",
   () =>
     MCP.Service.use((mcp: MCPNS.Interface) =>
@@ -843,6 +1191,108 @@ it.instance(
       }),
     ),
   { config: { mcp: {}, experimental: { mcp_timeout: 5000 } } },
+)
+
+it.instance(
+  "complete() forwards prompt and resource template references with context",
+  () =>
+    MCP.Service.use((mcp: MCPNS.Interface) =>
+      Effect.gen(function* () {
+        lastCreatedClientName = "completion-server"
+        const serverState = getOrCreateClientState("completion-server")
+        serverState.capabilities = { prompts: {}, resources: {}, completions: {} }
+
+        yield* mcp.add("completion-server", {
+          type: "local",
+          command: ["echo", "test"],
+          timeout: 2500,
+        })
+
+        const prompt = yield* mcp.complete(
+          "completion-server",
+          { type: "ref/prompt", name: "review" },
+          { name: "path", value: "src" },
+        )
+        const resource = yield* mcp.complete(
+          "completion-server",
+          { type: "ref/resource", uri: "repo://{owner}/{repo}/files/{path}" },
+          { name: "path", value: "src" },
+          { arguments: { owner: "opencode-ai", repo: "opencode" } },
+        )
+
+        expect(prompt?.completion.values).toEqual(["src-one", "src-two"])
+        expect(resource?.completion.values).toEqual(["src-one", "src-two"])
+        expect(serverState.completeCalls).toBe(2)
+        expect(serverState.completeTimeout).toBe(2500)
+        expect(serverState.completeRequests).toEqual([
+          {
+            ref: { type: "ref/prompt", name: "review" },
+            argument: { name: "path", value: "src" },
+          },
+          {
+            ref: { type: "ref/resource", uri: "repo://{owner}/{repo}/files/{path}" },
+            argument: { name: "path", value: "src" },
+            context: { arguments: { owner: "opencode-ai", repo: "opencode" } },
+          },
+        ])
+      }),
+    ),
+  { config: { mcp: {}, experimental: { mcp_timeout: 5000 } } },
+)
+
+it.instance(
+  "complete() skips servers without completion capability",
+  () =>
+    MCP.Service.use((mcp: MCPNS.Interface) =>
+      Effect.gen(function* () {
+        lastCreatedClientName = "no-completion-server"
+        const serverState = getOrCreateClientState("no-completion-server")
+        serverState.capabilities = { prompts: {} }
+
+        yield* mcp.add("no-completion-server", {
+          type: "local",
+          command: ["echo", "test"],
+        })
+
+        const result = yield* mcp.complete(
+          "no-completion-server",
+          { type: "ref/prompt", name: "review" },
+          { name: "path", value: "src" },
+        )
+
+        expect(result).toBeUndefined()
+        expect(serverState.completeCalls).toBe(0)
+      }),
+    ),
+  { config: { mcp: {} } },
+)
+
+it.instance(
+  "complete() returns undefined when completion fails",
+  () =>
+    MCP.Service.use((mcp: MCPNS.Interface) =>
+      Effect.gen(function* () {
+        lastCreatedClientName = "failing-completion-server"
+        const serverState = getOrCreateClientState("failing-completion-server")
+        serverState.capabilities = { completions: {} }
+        serverState.completeShouldFail = true
+
+        yield* mcp.add("failing-completion-server", {
+          type: "local",
+          command: ["echo", "test"],
+        })
+
+        const result = yield* mcp.complete(
+          "failing-completion-server",
+          { type: "ref/prompt", name: "review" },
+          { name: "path", value: "src" },
+        )
+
+        expect(result).toBeUndefined()
+        expect(serverState.completeCalls).toBe(1)
+      }),
+    ),
+  { config: { mcp: {} } },
 )
 
 it.instance(
