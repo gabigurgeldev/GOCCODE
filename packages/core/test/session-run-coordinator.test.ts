@@ -1,9 +1,33 @@
-import { describe, expect } from "bun:test"
-import { Cause, Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect"
+import { describe, expect, test } from "bun:test"
+import { Cause, Deferred, Effect, Equal, Exit, Fiber, Layer, Scope } from "effect"
 import { SessionRunCoordinator } from "@opencode-ai/core/session/run-coordinator"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(Layer.empty)
+
+describe("SessionRunCoordinator.Demand", () => {
+  const Demand = SessionRunCoordinator.Demand
+
+  test("combines associatively with an identity", () => {
+    const left = Demand.run.combine(Demand.wake(1))
+    const right = Demand.wake().combine(Demand.wake(3))
+
+    expect(Equal.equals(Demand.empty.combine(left), left)).toBeTrue()
+    expect(Equal.equals(left.combine(Demand.empty), left)).toBeTrue()
+    expect(Equal.equals(left.combine(right), right.combine(left))).toBeTrue()
+    expect(
+      Equal.equals(left.combine(right).combine(Demand.wake(2)), left.combine(right.combine(Demand.wake(2)))),
+    ).toBeTrue()
+  })
+
+  test("keeps only sequenced wakes newer than an interrupt boundary", () => {
+    const demand = Demand.run.combine(Demand.wake()).combine(Demand.wake(3))
+
+    expect(Equal.equals(demand.afterBoundary(2), Demand.wake(3))).toBeTrue()
+    expect(Equal.equals(demand.afterBoundary(3), Demand.empty)).toBeTrue()
+    expect(Equal.equals(demand.afterBoundary(), Demand.empty)).toBeTrue()
+  })
+})
 
 describe("SessionRunCoordinator", () => {
   it.effect("joins concurrent resumes for one key", () =>
@@ -25,6 +49,51 @@ describe("SessionRunCoordinator", () => {
         yield* Fiber.join(first)
         yield* Fiber.join(second)
         expect(runs).toBe(1)
+      }),
+    ),
+  )
+
+  it.effect("allocates fresh ownership when one run effect is reused", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let runs = 0
+        const coordinator = yield* SessionRunCoordinator.make({ drain: () => Effect.sync(() => runs++) })
+        const run = coordinator.run("session")
+
+        yield* run
+        yield* run
+
+        expect(runs).toBe(2)
+      }),
+    ),
+  )
+
+  it.effect("captures awaitIdle chains safely while settlement races", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const iterations = 500
+        const gates = Array.from({ length: iterations }, () => Deferred.makeUnsafe<void>())
+        let runs = 0
+        const coordinator = yield* SessionRunCoordinator.make({
+          drain: () =>
+            Effect.suspend(() => {
+              const gate = gates[runs++]
+              return gate === undefined ? Effect.die("Missing test gate") : Deferred.await(gate)
+            }),
+        })
+
+        for (let index = 0; index < iterations; index++) {
+          const run = yield* coordinator.run("session").pipe(Effect.forkChild)
+          yield* Effect.yieldNow
+          const idle = yield* coordinator.awaitIdle("session").pipe(Effect.forkChild({ startImmediately: true }))
+          const gate = gates[index]
+          if (gate === undefined) yield* Effect.die("Missing test gate")
+          yield* Deferred.succeed(gate, undefined)
+          yield* Effect.all([Fiber.join(run), Fiber.join(idle)])
+        }
+
+        expect(runs).toBe(iterations)
+        return undefined
       }),
     ),
   )
@@ -118,6 +187,106 @@ describe("SessionRunCoordinator", () => {
         yield* coordinator.awaitIdle("session").pipe(Effect.exit)
 
         expect(runs).toBe(2)
+      }),
+    ),
+  )
+
+  it.effect("preserves a newer wake coalesced behind a pending explicit run", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const firstStarted = yield* Deferred.make<void>()
+        const secondStarted = yield* Deferred.make<void>()
+        const modes: SessionRunCoordinator.Mode[] = []
+        const coordinator = yield* SessionRunCoordinator.make<string, void, never>({
+          drain: (_key, mode) =>
+            Effect.sync(() => modes.push(mode)).pipe(
+              Effect.flatMap((run) =>
+                run === 1
+                  ? Deferred.succeed(firstStarted, undefined).pipe(Effect.andThen(Effect.never))
+                  : Deferred.succeed(secondStarted, undefined),
+              ),
+            ),
+        })
+
+        yield* coordinator.wake("session", 1)
+        yield* Deferred.await(firstStarted)
+        const run = yield* coordinator.run("session").pipe(Effect.exit, Effect.forkChild)
+        yield* Effect.yieldNow
+        yield* coordinator.wake("session", 3)
+        yield* coordinator.interrupt("session", 2)
+        yield* Deferred.await(secondStarted)
+        yield* coordinator.awaitIdle("session").pipe(Effect.exit)
+
+        const runExit = yield* Fiber.join(run)
+        expect(Exit.isFailure(runExit) && Cause.hasInterruptsOnly(runExit.cause)).toBeTrue()
+        expect(modes).toEqual(["wake", "wake"])
+      }),
+    ),
+  )
+
+  it.effect("preserves a newer wake from an interrupted active combined demand", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const firstGate = yield* Deferred.make<void>()
+        const secondStarted = yield* Deferred.make<void>()
+        const thirdStarted = yield* Deferred.make<void>()
+        const modes: SessionRunCoordinator.Mode[] = []
+        const coordinator = yield* SessionRunCoordinator.make<string, void, never>({
+          drain: (_key, mode) =>
+            Effect.sync(() => modes.push(mode)).pipe(
+              Effect.flatMap((run) => {
+                if (run === 1) return Deferred.await(firstGate)
+                if (run === 2) return Deferred.succeed(secondStarted, undefined).pipe(Effect.andThen(Effect.never))
+                return Deferred.succeed(thirdStarted, undefined)
+              }),
+            ),
+        })
+
+        yield* coordinator.wake("session", 1)
+        const run = yield* coordinator.run("session").pipe(Effect.exit, Effect.forkChild)
+        yield* Effect.yieldNow
+        yield* coordinator.wake("session", 3)
+        yield* Deferred.succeed(firstGate, undefined)
+        yield* Deferred.await(secondStarted)
+        yield* coordinator.interrupt("session", 2)
+        yield* Deferred.await(thirdStarted)
+        yield* coordinator.awaitIdle("session").pipe(Effect.exit)
+
+        const runExit = yield* Fiber.join(run)
+        expect(Exit.isFailure(runExit) && Cause.hasInterruptsOnly(runExit.cause)).toBeTrue()
+        expect(modes).toEqual(["wake", "run", "wake"])
+      }),
+    ),
+  )
+
+  it.effect("suppresses an older wake from an interrupted active combined demand", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const firstGate = yield* Deferred.make<void>()
+        const secondStarted = yield* Deferred.make<void>()
+        const modes: SessionRunCoordinator.Mode[] = []
+        const coordinator = yield* SessionRunCoordinator.make<string, void, never>({
+          drain: (_key, mode) =>
+            Effect.sync(() => modes.push(mode)).pipe(
+              Effect.flatMap((run) => {
+                if (run === 1) return Deferred.await(firstGate)
+                return Deferred.succeed(secondStarted, undefined).pipe(Effect.andThen(Effect.never))
+              }),
+            ),
+        })
+
+        yield* coordinator.wake("session", 1)
+        const run = yield* coordinator.run("session").pipe(Effect.exit, Effect.forkChild)
+        yield* Effect.yieldNow
+        yield* coordinator.wake("session", 2)
+        yield* Deferred.succeed(firstGate, undefined)
+        yield* Deferred.await(secondStarted)
+        yield* coordinator.interrupt("session", 2)
+        yield* coordinator.awaitIdle("session").pipe(Effect.exit)
+
+        const runExit = yield* Fiber.join(run)
+        expect(Exit.isFailure(runExit) && Cause.hasInterruptsOnly(runExit.cause)).toBeTrue()
+        expect(modes).toEqual(["wake", "run"])
       }),
     ),
   )
@@ -311,6 +480,53 @@ describe("SessionRunCoordinator", () => {
         yield* coordinator.wake("session", 5)
         yield* Deferred.await(secondStarted)
         yield* coordinator.awaitIdle("session")
+        expect(runs).toBe(2)
+      }),
+    ),
+  )
+
+  it.effect("does not let an interrupted attempt completion settle its successor", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const firstStarted = yield* Deferred.make<void>()
+        const cleanupStarted = yield* Deferred.make<void>()
+        const cleanupGate = yield* Deferred.make<void>()
+        const secondStarted = yield* Deferred.make<void>()
+        const secondGate = yield* Deferred.make<void>()
+        const idleSettled = yield* Deferred.make<void>()
+        let runs = 0
+        const coordinator = yield* SessionRunCoordinator.make({
+          drain: () =>
+            Effect.sync(() => ++runs).pipe(
+              Effect.flatMap((run) =>
+                run === 1
+                  ? Deferred.succeed(firstStarted, undefined).pipe(
+                      Effect.andThen(Effect.never),
+                      Effect.onInterrupt(() =>
+                        Deferred.succeed(cleanupStarted, undefined).pipe(Effect.andThen(Deferred.await(cleanupGate))),
+                      ),
+                    )
+                  : Deferred.succeed(secondStarted, undefined).pipe(Effect.andThen(Deferred.await(secondGate))),
+              ),
+            ),
+        })
+
+        yield* coordinator.wake("session", 1)
+        yield* Deferred.await(firstStarted)
+        const interrupt = yield* coordinator.interrupt("session", 2).pipe(Effect.forkChild)
+        yield* Deferred.await(cleanupStarted)
+        yield* coordinator.wake("session", 3)
+        yield* Deferred.succeed(cleanupGate, undefined)
+        yield* Fiber.join(interrupt)
+        yield* Deferred.await(secondStarted)
+        const idle = yield* coordinator
+          .awaitIdle("session")
+          .pipe(Effect.ensuring(Deferred.succeed(idleSettled, undefined)), Effect.forkChild)
+
+        yield* Effect.yieldNow
+        expect(yield* Deferred.isDone(idleSettled)).toBeFalse()
+        yield* Deferred.succeed(secondGate, undefined)
+        yield* Fiber.join(idle)
         expect(runs).toBe(2)
       }),
     ),
@@ -844,6 +1060,37 @@ describe("SessionRunCoordinator", () => {
       const idleExit = yield* Fiber.await(idle)
       expect(Exit.isFailure(runExit) && Cause.hasInterruptsOnly(runExit.cause)).toBeTrue()
       expect(Exit.isSuccess(idleExit)).toBeTrue()
+    }),
+  )
+
+  it.effect("settles a post-stop run waiter when its owning scope closes", () =>
+    Effect.gen(function* () {
+      const scope = yield* Scope.make()
+      const started = yield* Deferred.make<void>()
+      const cleanupStarted = yield* Deferred.make<void>()
+      const cleanupGate = yield* Deferred.make<void>()
+      const coordinator = yield* SessionRunCoordinator.make<string, void, never>({
+        drain: () =>
+          Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() =>
+              Deferred.succeed(cleanupStarted, undefined).pipe(Effect.andThen(Deferred.await(cleanupGate))),
+            ),
+          ),
+      }).pipe(Scope.provide(scope))
+
+      yield* coordinator.wake("session")
+      yield* Deferred.await(started)
+      const interrupt = yield* coordinator.interrupt("session").pipe(Effect.forkChild)
+      yield* Deferred.await(cleanupStarted)
+      const run = yield* coordinator.run("session").pipe(Effect.forkChild)
+      const close = yield* Scope.close(scope, Exit.void).pipe(Effect.forkChild)
+
+      const runExit = yield* Fiber.await(run)
+      expect(Exit.isFailure(runExit) && Cause.hasInterruptsOnly(runExit.cause)).toBeTrue()
+      yield* Deferred.succeed(cleanupGate, undefined)
+      yield* Fiber.join(interrupt)
+      yield* Fiber.join(close)
     }),
   )
 
