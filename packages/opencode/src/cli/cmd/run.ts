@@ -23,6 +23,7 @@ import { Filesystem } from "@/util/filesystem"
 import { createOpencodeClient, type OpencodeClient, type ToolPart } from "@opencode-ai/sdk/v2"
 import { FormatError, FormatUnknownError } from "../error"
 import { INTERACTIVE_INPUT_ERROR, resolveInteractiveStdin } from "./run/runtime.stdin"
+import { fetchDescendantIDs } from "./run/tree"
 
 type ModelInput = Parameters<OpencodeClient["session"]["prompt"]>[0]["model"]
 
@@ -632,8 +633,56 @@ export const RunCommand = effectCmd({
         async function loop(client: OpencodeClient, events: Awaited<ReturnType<typeof sdk.event.subscribe>>) {
           const toggles = new Map<string, boolean>()
           let error: string | undefined
+          // `tree` is the transitive set of sessions under this run. It is
+          // the membership oracle for "should this permission prompt count
+          // as ours" — a nested subagent's permission event carries the
+          // deepest session's id, and equality against the root id would
+          // miss it.
+          //
+          // Maintenance:
+          //   - seeded with the entire descendant chain so attach mode
+          //     surfaces prompts pending from before the subscription;
+          //   - extended on `session.created`/`session.updated` whenever a
+          //     new session's parent is already in the tree;
+          //   - on out-of-order events (grandchild seen before parent),
+          //     `belongsToTree` walks the chain via the SDK as a fallback.
+          const treeSeed = await fetchDescendantIDs(client, sessionID).catch((error) => {
+            UI.error(`failed to seed session tree, nested permission prompts may be missed (${String(error)})`)
+            return new Set<string>([sessionID])
+          })
+          const tree = treeSeed
+
+          const fetchParentID = (childID: string): Promise<{ parentID?: string } | undefined> =>
+            client.session
+              .get({ sessionID: childID }, { throwOnError: true })
+              .then((r) => ({ parentID: r.data?.parentID }))
+              .catch(() => undefined)
+
+          const belongsToTree = async (candidateID: string): Promise<boolean> => {
+            if (tree.has(candidateID)) return true
+            const chain: string[] = []
+            const seen = new Set<string>()
+            let cur: string | undefined = candidateID
+            while (cur && !seen.has(cur)) {
+              seen.add(cur)
+              chain.push(cur)
+              if (tree.has(cur)) {
+                for (const id of chain) tree.add(id)
+                return true
+              }
+              const lookup = await fetchParentID(cur)
+              if (!lookup) return false
+              cur = lookup.parentID
+            }
+            return false
+          }
 
           for await (const event of events.stream) {
+            if (event.type === "session.created" || event.type === "session.updated") {
+              const info = event.properties.info
+              if (info.parentID && tree.has(info.parentID)) tree.add(info.id)
+            }
+
             if (
               event.type === "message.updated" &&
               event.properties.sessionID === sessionID &&
@@ -730,8 +779,15 @@ export const RunCommand = effectCmd({
 
             if (event.type === "permission.asked") {
               const permission = event.properties
-              if (permission.sessionID !== sessionID) continue
+              // Tree membership covers any depth; we still honor "not ours"
+              // for prompts that belong to a parallel run on the same
+              // server instance. If a grandchild's `session.created` race
+              // arrived before this permission, fall back to an SDK ancestry
+              // walk so we don't silently drop our own prompt.
+              if (!tree.has(permission.sessionID) && !(await belongsToTree(permission.sessionID))) continue
 
+              // Auto-accept/reject behaviour applies to every descendant
+              // because they are all part of this run.
               if (args["dangerously-skip-permissions"]) {
                 await client.permission.reply({
                   requestID: permission.id,

@@ -74,6 +74,9 @@ export class Subscription {
         return this.handlePartUpdated(event)
       case "message.part.delta":
         return this.handlePartDelta(event)
+      case "session.deleted":
+        this.permission.forgetSession(event.properties.sessionID)
+        return
     }
   }
 

@@ -42,6 +42,7 @@ import {
   SUBAGENT_CALL_BOOTSTRAP_LIMIT,
   type SubagentData,
 } from "./subagent-data"
+import { fetchDescendants, type DescendantInfo } from "./tree"
 import { traceFooterOutput, writeSessionOutput } from "./stream"
 import type {
   FooterApi,
@@ -674,7 +675,7 @@ function createLayer(input: StreamInput) {
         })
 
         const bootstrap = Effect.fn("RunStreamTransport.bootstrap")(function* () {
-          const [messagesList, children, permissions, questions] = yield* Effect.all(
+          const [messagesList, descendants, permissions, questions] = yield* Effect.all(
             [
               messages(
                 input.sessionID,
@@ -684,13 +685,13 @@ function createLayer(input: StreamInput) {
                     : Math.max(input.replayLimit, SUBAGENT_BOOTSTRAP_LIMIT)
                   : SUBAGENT_BOOTSTRAP_LIMIT,
               ),
-              Effect.promise(() =>
-                input.sdk.session.children({
-                  sessionID: input.sessionID,
-                }),
-              ).pipe(
-                Effect.map((item) => item.data ?? []),
-                Effect.orElseSucceed(() => []),
+              // Bootstrap with the full descendant tree, not just direct
+              // children. `bootstrapSubagentData` only registers blocker
+              // tabs for sessions in the `children` set, so a one-level
+              // fetch silently drops grandchild prompts that were already
+              // pending when the transport started.
+              Effect.promise(() => fetchDescendants(input.sdk, input.sessionID)).pipe(
+                Effect.orElseSucceed(() => [] as DescendantInfo[]),
               ),
               Effect.promise(() => input.sdk.permission.list()).pipe(
                 Effect.map((item) => item.data ?? []),
@@ -750,7 +751,7 @@ function createLayer(input: StreamInput) {
           bootstrapSubagentData({
             data: state.subagent,
             messages: messagesList,
-            children,
+            children: descendants,
             permissions,
             questions,
           })
