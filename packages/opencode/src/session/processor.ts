@@ -33,6 +33,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ToolOutput, Usage, type LLMEvent } from "@opencode-ai/llm"
 
 const DOOM_LOOP_THRESHOLD = 3
+const DOOP_REASONING_TEXT_REPEAT_THRESHOLD = 100;
 export type Result = "compact" | "stop" | "continue"
 
 export interface Handle {
@@ -83,6 +84,7 @@ interface ProcessorContext extends Input {
   currentTextID: string | undefined
   reasoningMap: Record<string, SessionV1.ReasoningPart>
   v2AssistantMessageID: SessionMessage.ID | undefined
+  reasoningTextRepeatCount: number;
 }
 
 type StreamEvent = LLMEvent
@@ -125,6 +127,7 @@ export const layer = Layer.effect(
         currentTextID: undefined,
         reasoningMap: {},
         v2AssistantMessageID: undefined,
+        reasoningTextRepeatCount: 0
       }
       const mirrorAssistant = flags.experimentalEventSystem && !input.assistantMessage.summary
       let aborted = false
@@ -397,6 +400,13 @@ export const layer = Layer.effect(
           case "reasoning-delta":
             // Match dev: silently drop orphan deltas (no preceding reasoning-start).
             if (!(value.id in ctx.reasoningMap)) return
+            // Some providers (e.g Kimi 2.6) gets stuck in reasoning loop. This is used to avoid that
+            if (ctx.reasoningMap[value.id].text.endsWith(value.text)) {
+              ctx.reasoningTextRepeatCount++;
+              if (ctx.reasoningTextRepeatCount > DOOP_REASONING_TEXT_REPEAT_THRESHOLD) {
+                yield* Effect.fail(new Error("Reasoning loop detected: text is repeating infinitely."));
+              }
+            }
             ctx.reasoningMap[value.id].text += value.text
             if (value.providerMetadata) ctx.reasoningMap[value.id].metadata = value.providerMetadata
             if (mirrorAssistant) {
