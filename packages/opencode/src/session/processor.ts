@@ -108,10 +108,31 @@ export const layer = Layer.effect(
     const database = yield* Database.Service
 
     const create = Effect.fn("SessionProcessor.create")(function* (input: Input) {
-      // Pre-capture snapshot before the LLM stream starts. The AI SDK
-      // may execute tools internally before emitting start-step events,
-      // so capturing inside the event handler can be too late.
-      const initialSnapshot = yield* snapshot.track()
+      // Capture before streaming; some providers execute tools before
+      // emitting step-start events.
+      const preparingSnapshotsPartHolder: [SessionV1.PreparingSnapshotsPart | undefined] = [undefined]
+      const finishPreparingSnapshotsPart = Effect.gen(function* () {
+        const preparingSnapshotsPart = preparingSnapshotsPartHolder[0]
+        if (!preparingSnapshotsPart || preparingSnapshotsPart.time.end !== undefined) return
+        preparingSnapshotsPart.time.end = Date.now()
+        yield* session.updatePart(preparingSnapshotsPart).pipe(Effect.ignore)
+      })
+      const initialSnapshot = yield* snapshot
+        .track({
+          onPreparingSnapshotsStart: () =>
+            Effect.gen(function* () {
+              const next: SessionV1.PreparingSnapshotsPart = {
+                id: PartID.ascending(),
+                messageID: input.assistantMessage.id,
+                sessionID: input.assistantMessage.sessionID,
+                type: "preparing-snapshots",
+                time: { start: Date.now() },
+              }
+              preparingSnapshotsPartHolder[0] = next
+              yield* session.updatePart(next).pipe(Effect.ignore)
+            }),
+        })
+        .pipe(Effect.onExit(() => finishPreparingSnapshotsPart))
       const ctx: ProcessorContext = {
         assistantMessage: input.assistantMessage,
         sessionID: input.sessionID,

@@ -121,6 +121,17 @@ export const ReasoningPart = Schema.Struct({
 }).annotate({ identifier: "ReasoningPart" })
 export type ReasoningPart = Types.DeepMutable<Schema.Schema.Type<typeof ReasoningPart>>
 
+// Records snapshot preparation before the LLM stream starts.
+export const PreparingSnapshotsPart = Schema.Struct({
+  ...partBase,
+  type: Schema.Literal("preparing-snapshots"),
+  time: Schema.Struct({
+    start: NonNegativeInt,
+    end: Schema.optional(NonNegativeInt),
+  }),
+}).annotate({ identifier: "PreparingSnapshotsPart" })
+export type PreparingSnapshotsPart = Types.DeepMutable<Schema.Schema.Type<typeof PreparingSnapshotsPart>>
+
 const filePartSourceBase = {
   text: Schema.Struct({
     value: Schema.String,
@@ -360,6 +371,7 @@ export const Part = Schema.Union([
   TextPart,
   SubtaskPart,
   ReasoningPart,
+  PreparingSnapshotsPart,
   FilePart,
   ToolPart,
   StepStartPart,
@@ -374,6 +386,7 @@ export type Part =
   | TextPart
   | SubtaskPart
   | ReasoningPart
+  | PreparingSnapshotsPart
   | FilePart
   | ToolPart
   | StepStartPart

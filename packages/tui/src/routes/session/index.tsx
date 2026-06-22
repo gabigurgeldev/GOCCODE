@@ -35,6 +35,7 @@ import type {
   UserMessage,
   TextPart,
   ReasoningPart,
+  PreparingSnapshotsPart,
   SessionStatus,
 } from "@opencode-ai/sdk/v2"
 import { useLocal } from "../../context/local"
@@ -1572,6 +1573,7 @@ const PART_MAPPING = {
   text: TextPart,
   tool: ToolPart,
   reasoning: ReasoningPart,
+  "preparing-snapshots": PreparingSnapshotsPart,
 }
 
 const INLINE_TOOL_ICON_WIDTH = 2
@@ -1680,6 +1682,39 @@ function ReasoningHeader(props: {
         </text>
       </Match>
     </Switch>
+  )
+}
+
+function PreparingSnapshotsPart(props: { last: boolean; part: PreparingSnapshotsPart; message: AssistantMessage }) {
+  const { theme } = useTheme()
+  const isDone = createMemo(() => props.part.time.end !== undefined)
+  const duration = createMemo(() => {
+    const end = props.part.time.end
+    return end === undefined ? 0 : Math.max(0, end - props.part.time.start)
+  })
+  const fg = () => RGBA.fromValues(theme.warning.r, theme.warning.g, theme.warning.b, theme.thinkingOpacity)
+
+  return (
+    <box
+      id={"preparing-snapshots-" + props.part.id}
+      paddingLeft={3}
+      marginTop={1}
+      flexDirection="column"
+      flexShrink={0}
+    >
+      <Switch>
+        <Match when={!isDone()}>
+          <box flexDirection="row">
+            <Spinner color={fg()}>Preparing snapshots</Spinner>
+          </box>
+        </Match>
+        <Match when={true}>
+          <text fg={fg()} wrapMode="none">
+            <span>Prepared snapshots · {Locale.duration(duration())}</span>
+          </text>
+        </Match>
+      </Switch>
+    </box>
   )
 }
 
