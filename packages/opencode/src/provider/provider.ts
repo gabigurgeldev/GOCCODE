@@ -31,6 +31,7 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { ModelStatus } from "./model-status"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderError } from "./error"
+import { filterResponseFrame } from "@opencode-ai/core/util/sse"
 
 const OPENAI_HEADER_TIMEOUT_DEFAULT = 10_000
 
@@ -1686,8 +1687,10 @@ export const layer = Layer.effect(
         const customFetch = options["fetch"]
         const chunkTimeout = options["chunkTimeout"]
         const headerTimeout = options["headerTimeout"]
+        const filterSseFrame: string[] | undefined = options["filterSseFrame"]
         delete options["chunkTimeout"]
         delete options["headerTimeout"]
+        delete options["filterSseFrame"]
 
         options["fetch"] = async (input: any, init?: BunFetchRequestInit) => {
           const fetchFn = customFetch ?? fetch
@@ -1711,6 +1714,19 @@ export const layer = Layer.effect(
             // @ts-ignore see here: https://github.com/oven-sh/bun/issues/16682
             timeout: false,
           }).finally(() => headerTimeoutCtl?.clear())
+
+          // Filter out synthetic SSE frames that some
+          // OpenAI-compatible proxies emit before the real Responses API events.
+          if (filterSseFrame?.length) {
+            const url = typeof input === "string" ? input : input instanceof Request ? input.url : ""
+            if (url.includes("/responses")) {
+              const filtered = filterResponseFrame(res, filterSseFrame)
+              if (filtered) {
+                if (!chunkAbortCtl) return filtered
+                return wrapSSE(filtered, chunkTimeout, chunkAbortCtl)
+              }
+            }
+          }
 
           if (!chunkAbortCtl) return res
           return wrapSSE(res, chunkTimeout, chunkAbortCtl)
