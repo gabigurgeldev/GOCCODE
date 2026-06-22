@@ -1,13 +1,15 @@
 import { Button } from "@opencode-ai/ui/button"
 import { useDialog } from "@opencode-ai/ui/context/dialog"
+import { Icon } from "@opencode-ai/ui/icon"
 import { Spinner } from "@opencode-ai/ui/spinner"
 import { showToast } from "@opencode-ai/ui/toast"
-import { createEffect, createMemo, For, Match, onCleanup, Show, Switch } from "solid-js"
+import { WslDistroIcon } from "@opencode-ai/ui/wsl-distro-icon"
+import { createEffect, createMemo, For, onCleanup, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useLanguage } from "@/context/language"
 import { usePlatform } from "@/context/platform"
 import { useWslServers } from "./context"
-import { enterWslOpencodeStep } from "./settings-model"
+import type { WslDistroProbe, WslServerConfig } from "./types"
 
 type WslServerStep = "wsl" | "distro" | "opencode"
 
@@ -18,7 +20,9 @@ function isHiddenDistro(name: string) {
 }
 
 interface DialogWslServerProps {
-  onAdded?: (distro: string) => void | Promise<void>
+  onAdded?: (distro: string, config: WslServerConfig) => void | Promise<void>
+  onCancel?: () => void
+  onTitleChange?: (title: string) => void
 }
 
 export function DialogAddWslServer(props: DialogWslServerProps = {}) {
@@ -30,8 +34,9 @@ export function DialogAddWslServer(props: DialogWslServerProps = {}) {
   const [store, setStore] = createStore({
     step: undefined as WslServerStep | undefined,
     selectedDistro: null as string | null,
-    installTarget: undefined as string | undefined,
     adding: false,
+    installDistroView: false,
+    installDistroSearch: "",
   })
   const current = () => wslServers.data
   let disposed = false
@@ -48,13 +53,19 @@ export function DialogAddWslServer(props: DialogWslServerProps = {}) {
   const addableInstalledDistros = createMemo(() => {
     return visibleInstalledDistros().filter((item) => !existingServerDistros().has(item.name))
   })
+  const readyAddableInstalledDistros = createMemo(() =>
+    addableInstalledDistros().filter((item) => {
+      const probe = current()?.distroProbes[item.name]
+      return item.version !== 1 && !!probe && probe.canExecute && probe.hasBash && probe.hasCurl
+    }),
+  )
   const selectedDistro = createMemo(() => {
-    if (store.selectedDistro && addableInstalledDistros().some((item) => item.name === store.selectedDistro)) {
+    if (store.selectedDistro && readyAddableInstalledDistros().some((item) => item.name === store.selectedDistro)) {
       return store.selectedDistro
     }
     const distro = defaultInstalledDistro()
-    if (distro && !existingServerDistros().has(distro.name)) return distro.name
-    return null
+    if (distro && readyAddableInstalledDistros().some((item) => item.name === distro.name)) return distro.name
+    return readyAddableInstalledDistros()[0]?.name ?? null
   })
   const selectedProbe = createMemo(() => {
     const distro = selectedDistro()
@@ -101,6 +112,16 @@ export function DialogAddWslServer(props: DialogWslServerProps = {}) {
     if (probe.hasBash && probe.hasCurl) return null
     return probe
   })
+  const distroProblemMessage = createMemo(() => {
+    const distro = selectedDistro()
+    if (selectedInstalled()?.version === 1) return language.t("wsl.onboarding.wsl1Unsupported")
+    if (distroUnavailableMessage()) return language.t("wsl.onboarding.firstRunRequired", { distro })
+    const probe = distroMissingTools()
+    if (!probe) return null
+    if (!probe.hasBash && !probe.hasCurl) return language.t("wsl.onboarding.toolsRequired")
+    if (!probe.hasBash) return language.t("wsl.onboarding.bashRequired")
+    return language.t("wsl.onboarding.curlRequired")
+  })
   const installableDistros = createMemo(() => {
     const online = visibleOnlineDistros()
     const installed = new Set(visibleInstalledDistros().map((item) => item.name))
@@ -109,15 +130,88 @@ export function DialogAddWslServer(props: DialogWslServerProps = {}) {
       .filter((item) => !installed.has(item.name))
       .filter((item) => !(item.name === "Ubuntu" && hasVersionedUbuntu))
   })
-  const installTarget = createMemo(
-    () => installableDistros().find((item) => item.name === store.installTarget) ?? installableDistros()[0] ?? null,
-  )
-  const installingDistro = createMemo(() => current()?.job?.kind === "install-distro")
+  const filteredInstallableDistros = createMemo(() => {
+    const query = normalizeDistroSearch(store.installDistroSearch)
+    if (!query) return installableDistros()
+    return installableDistros().filter((item) => normalizeDistroSearch(`${item.label} ${item.name}`).includes(query))
+  })
+  const installingDistro = (name: string) => {
+    const job = current()?.job
+    return job?.kind === "install-distro" && job.distro === name
+  }
   const installingOpencode = createMemo(() => {
     const job = current()?.job
     return job?.kind === "install-opencode" && job.distro === selectedDistro()
   })
+  const probingOpencode = createMemo(() => {
+    const job = current()?.job
+    return job?.kind === "probe-opencode" && job.distro === selectedDistro()
+  })
+  const opencodeChecking = createMemo(() => !!selectedDistro() && distroReady() && (!opencodeCheck() || probingOpencode()))
+  const opencodeStepState = createMemo(() => {
+    const check = opencodeCheck()
+    if (installingOpencode()) return "working"
+    if (opencodeChecking()) return "checking"
+    if (opencodeReady() && check?.matchesDesktop !== false) return "ready"
+    if (check?.matchesDesktop === false) return "update"
+    if (check && !check.resolvedPath) return "missing"
+    if (check?.error) return "error"
+    return "missing"
+  })
+  const opencodeStatusText = createMemo(() => {
+    const distro = selectedDistro() ?? language.t("wsl.onboarding.selectedDistro")
+    if (opencodeStepState() === "working") {
+      return opencodeCheck()?.resolvedPath
+        ? language.t("wsl.onboarding.updatingOpencodeIn", { distro })
+        : language.t("wsl.onboarding.installingOpencodeIn", { distro })
+    }
+    if (opencodeStepState() === "checking") return language.t("wsl.onboarding.checkingOpencodeIn", { distro })
+    if (opencodeStepState() === "error") return language.t("wsl.onboarding.opencodeCheckFailedIn", { distro })
+    if (opencodeStepState() === "ready") return language.t("wsl.onboarding.opencodeUpToDateIn", { distro })
+    if (opencodeStepState() === "update") return language.t("wsl.onboarding.opencodeUpdateNeededIn", { distro })
+    return language.t("wsl.onboarding.opencodeNotInstalledIn", { distro })
+  })
+  const opencodeDetailRows = createMemo(() => {
+    const check = opencodeCheck()
+    const middleRows = check?.resolvedPath
+      ? [
+          {
+            label: language.t("wsl.onboarding.opencodeWslVersion"),
+            value: check.version ?? language.t("wsl.onboarding.unknown"),
+          },
+        ]
+      : [
+          {
+            label: language.t("wsl.onboarding.opencodeStatus"),
+            value: opencodeChecking()
+              ? language.t("wsl.onboarding.checking")
+              : opencodeStepState() === "error"
+                ? language.t("wsl.onboarding.checkFailed")
+                : language.t("wsl.onboarding.notInstalled"),
+          },
+        ]
+    return [
+      {
+        label: language.t("wsl.onboarding.opencodeDesktopVersion"),
+        value: check?.expectedVersion ?? language.t("wsl.onboarding.unknown"),
+      },
+      ...middleRows,
+      {
+        label: language.t("wsl.onboarding.opencodeInstallPath"),
+        value: check?.resolvedPath ?? language.t("wsl.onboarding.notFoundTitle"),
+      },
+    ]
+  })
+  const opencodeHelperText = createMemo(() => {
+    if (opencodeStepState() === "ready") return language.t("wsl.onboarding.opencodeReadyToAdd")
+    if (opencodeStepState() === "checking" || opencodeStepState() === "working")
+      return language.t("wsl.onboarding.opencodeCheckingToContinue")
+    if (opencodeStepState() === "missing") return language.t("wsl.onboarding.installOpencodeOnlyToContinue")
+    if (opencodeStepState() === "error") return language.t("wsl.onboarding.opencodeCheckAgainToContinue")
+    return language.t("wsl.onboarding.installOpencodeToContinue")
+  })
   const allReady = createMemo(() => wslReady() && distroReady() && opencodeReady())
+  const opencodeNeedsInstall = createMemo(() => !opencodeReady() || opencodeCheck()?.matchesDesktop === false)
   const addDisabled = createMemo(() => {
     const job = current()?.job
     if (!job) return store.adding
@@ -128,11 +222,36 @@ export function DialogAddWslServer(props: DialogWslServerProps = {}) {
     if (!distroReady()) return "distro"
     return "opencode"
   })
-  // activeStep falls back to recommendedStep when the user hasn't picked one.
-  // Once the user clicks a step tab we respect their choice rather than snapping
-  // them back when a probe result updates recommendedStep.
-  const activeStep = createMemo(() => store.step ?? recommendedStep())
-
+  const activeStep = createMemo(() => {
+    if (!store.step && wslReady()) return "distro"
+    if (store.step === "wsl" && wslReady()) return "distro"
+    return store.step ?? recommendedStep()
+  })
+  const activeStepIndex = createMemo(() => STEPS.indexOf(activeStep()))
+  const steps = createMemo(() => {
+    const recommendedIndex = STEPS.indexOf(recommendedStep())
+    return STEPS.map((step) => {
+      const index = STEPS.indexOf(step)
+      const done =
+        step === "wsl"
+          ? wslReady()
+          : step === "distro"
+            ? distroReady()
+            : activeStepIndex() >= index && opencodeReady() && opencodeCheck()?.matchesDesktop !== false
+      return {
+        step,
+        title:
+          step === "wsl"
+            ? language.t("wsl.server.label")
+            : step === "distro"
+              ? language.t("wsl.onboarding.step.distro")
+              : language.t("wsl.onboarding.step.opencode"),
+        done,
+        active: activeStep() === step,
+        locked: index > recommendedIndex && !done,
+      }
+    })
+  })
   const autoProbe = createMemo(() => {
     const state = current()
     if (!state || busy()) return null
@@ -148,12 +267,19 @@ export function DialogAddWslServer(props: DialogWslServerProps = {}) {
     }
     if (!distro || !distroReady()) return null
     if (!state.opencodeChecks[distro]) {
+      if (activeStep() !== "opencode") return null
       return { key: `probe-opencode:${distro}`, run: () => api.probeOpencode(distro) }
     }
     return null
   })
 
   let lastAutoProbe: string | null = null
+  createEffect(() => {
+    props.onTitleChange?.(
+      store.installDistroView ? language.t("wsl.onboarding.installDistroTitle") : language.t("wsl.server.add"),
+    )
+  })
+
   createEffect(() => {
     const probe = autoProbe()
     if (!probe || probe.key === lastAutoProbe) return
@@ -173,14 +299,6 @@ export function DialogAddWslServer(props: DialogWslServerProps = {}) {
     })()
   })
 
-  const wslMessage = createMemo(() => {
-    const state = current()
-    if (!state || state.job?.kind === "runtime") return language.t("wsl.onboarding.checkingRuntime")
-    if (state.pendingRestart) return language.t("wsl.onboarding.restartRequired")
-    if (state.runtime?.available) return state.runtime.version ?? language.t("wsl.onboarding.ready")
-    return state.runtime?.error ?? language.t("wsl.onboarding.required")
-  })
-
   const distroMessage = createMemo(() => {
     const state = current()
     if (!state) return language.t("wsl.onboarding.checkingDistros")
@@ -195,36 +313,6 @@ export function DialogAddWslServer(props: DialogWslServerProps = {}) {
       return language.t("wsl.onboarding.distroReady", { distro: selectedProbe()!.name })
     if (distro) return language.t("wsl.onboarding.finishingDistro", { distro })
     return language.t("wsl.onboarding.pickDistro")
-  })
-
-  const opencodeMessage = createMemo(() => {
-    const state = current()
-    if (!state) return language.t("wsl.onboarding.checkingOpencode")
-    const distro = selectedDistro()
-    if (state.job?.kind === "install-opencode") {
-      return distro
-        ? language.t("wsl.onboarding.updatingOpencodeIn", { distro })
-        : language.t("wsl.onboarding.updatingOpencode")
-    }
-    if (state.job?.kind === "probe-opencode") {
-      return distro
-        ? language.t("wsl.onboarding.checkingOpencodeIn", { distro })
-        : language.t("wsl.onboarding.checkingOpencode")
-    }
-    if (opencodeCheck()?.error) return opencodeCheck()!.error
-    if (opencodeCheck()?.matchesDesktop === false) {
-      return distro
-        ? language.t("wsl.onboarding.updateOpencodeIn", { distro })
-        : language.t("wsl.onboarding.updateOpencode")
-    }
-    if (opencodeReady()) {
-      return distro
-        ? language.t("wsl.onboarding.opencodeReadyIn", { distro })
-        : language.t("wsl.onboarding.opencodeReady")
-    }
-    return distro
-      ? language.t("wsl.onboarding.installOpencodeIn", { distro })
-      : language.t("wsl.onboarding.chooseDistroFirst")
   })
 
   const run = async (action: () => Promise<unknown>) => {
@@ -243,13 +331,83 @@ export function DialogAddWslServer(props: DialogWslServerProps = {}) {
 
   const selectDistro = (name: string) => {
     setStore("selectedDistro", name)
-    setStore("step", undefined)
+  }
+
+  const installDistro = (name: string) => {
+    setStore("selectedDistro", name)
+    setStore("step", "distro")
+    void run(async () => {
+      await api.installDistro(name)
+      setStore("installDistroView", false)
+    })
   }
 
   const openOpencodeStep = () => {
     const distro = selectedDistro()
     if (!distro) return
-    void run(() => enterWslOpencodeStep(distro, api.probeOpencode, (step) => setStore("step", step)))
+    setStore("step", "opencode")
+  }
+  const back = () => {
+    if (store.installDistroView) {
+      setStore("installDistroView", false)
+      return
+    }
+    const index = activeStepIndex()
+    if (activeStep() === "distro" && wslReady()) {
+      cancel()
+      return
+    }
+    if (index <= 0) return
+    setStore("step", STEPS[index - 1])
+  }
+
+  const primaryLabel = createMemo(() => {
+    if (activeStep() === "opencode") return language.t("wsl.server.add")
+    return language.t("common.continue")
+  })
+  const opencodeInstallLabel = createMemo(() =>
+    opencodeCheck()?.resolvedPath
+      ? language.t("wsl.onboarding.updateOpencode")
+      : language.t("wsl.onboarding.installOpencode"),
+  )
+  const primaryDisabled = createMemo(() => {
+    if (store.installDistroView) return true
+    if (activeStep() === "wsl") return busy() || !wslReady()
+    if (activeStep() === "distro") return busy() || !selectedDistro() || !distroReady()
+    if (opencodeNeedsInstall()) return true
+    return !allReady() || !selectedDistro() || addDisabled()
+  })
+  const primaryHelper = createMemo(() => {
+    if (store.installDistroView) return null
+    if (activeStep() === "wsl" && !wslReady()) return language.t("wsl.onboarding.wslContinueBlocked")
+    if (activeStep() === "distro" && !selectedDistro()) return language.t("wsl.onboarding.chooseDistroFirst")
+    if (activeStep() === "distro" && !distroReady()) return language.t("wsl.onboarding.fixDistroOrChooseReady")
+    if (activeStep() === "opencode" && opencodeChecking())
+      return language.t("wsl.onboarding.opencodeCheckingToContinue")
+    if (activeStep() === "opencode" && opencodeNeedsInstall())
+      return language.t("wsl.onboarding.installOpencodeToContinue")
+    if (activeStep() === "opencode" && !allReady()) return language.t("wsl.onboarding.opencodeContinueBlocked")
+    return null
+  })
+  const runPrimaryAction = () => {
+    if (primaryDisabled()) return
+    if (activeStep() === "wsl") {
+      setStore("step", "distro")
+      return
+    }
+    if (activeStep() === "distro") {
+      openOpencodeStep()
+      return
+    }
+    void finish()
+  }
+
+  const cancel = () => {
+    if (props.onCancel) {
+      props.onCancel()
+      return
+    }
+    dialog.close()
   }
 
   const finish = async () => {
@@ -257,9 +415,9 @@ export function DialogAddWslServer(props: DialogWslServerProps = {}) {
     if (!distro) return
     setStore("adding", true)
     try {
-      await api.addServer(distro)
+      const config = await api.addServer(distro)
       if (props.onAdded) {
-        await props.onAdded(distro)
+        await props.onAdded(distro, config)
       } else {
         dialog.close()
       }
@@ -270,44 +428,6 @@ export function DialogAddWslServer(props: DialogWslServerProps = {}) {
     }
   }
 
-  const steps = createMemo(() => {
-    const active = activeStep()
-    const activeIndex = STEPS.indexOf(active)
-    const recommendedIndex = STEPS.indexOf(recommendedStep())
-    return STEPS.map((step) => {
-      const index = STEPS.indexOf(step)
-      return {
-        step,
-        title:
-          step === "wsl"
-            ? language.t("wsl.server.label")
-            : step === "distro"
-              ? language.t("wsl.onboarding.step.distro")
-              : language.t("wsl.onboarding.step.opencode"),
-        state:
-          active === step
-            ? "current"
-            : step === "wsl"
-              ? wslReady()
-                ? "done"
-                : "warning"
-              : step === "distro"
-                ? distroReady()
-                  ? "done"
-                  : index > activeIndex
-                    ? "locked"
-                    : "warning"
-                : opencodeCheck()?.matchesDesktop === false
-                  ? "warning"
-                  : opencodeReady()
-                    ? "done"
-                    : index > activeIndex
-                      ? "locked"
-                      : "warning",
-        locked: index > recommendedIndex,
-      }
-    })
-  })
   const loadError = createMemo(() => {
     const error = wslServers.error
     if (!error) return language.t("wsl.onboarding.loadFailed")
@@ -315,298 +435,513 @@ export function DialogAddWslServer(props: DialogWslServerProps = {}) {
   })
 
   return (
-    <div class="px-5 pb-5 flex flex-col gap-4">
+    <div class="flex min-h-0 flex-1 flex-col gap-3 px-5 pb-5">
       <Show
         when={!wslServers.isPending}
-        fallback={<div class="px-1 py-6 text-14-regular text-text-weak">{language.t("wsl.onboarding.loading")}</div>}
+        fallback={<div class="px-1 py-6 text-12-regular text-text-weak">{language.t("wsl.onboarding.loading")}</div>}
       >
         <Show
           when={!wslServers.isError}
-          fallback={<div class="px-1 py-6 text-14-regular text-text-weak">{loadError()}</div>}
+          fallback={<div class="px-1 py-6 text-12-regular text-text-weak">{loadError()}</div>}
         >
-          <div class="flex gap-2 pb-1">
+          <div class="flex items-center gap-2 pb-2">
             <For each={steps()}>
-              {(item) => (
+              {(item, index) => (
                 <button
                   type="button"
-                  class="basis-0 flex-1 min-w-0 rounded-md border px-3 py-2 text-left transition-colors"
+                  class="basis-0 flex-1 min-w-0 border-b pb-2 text-left transition-colors disabled:cursor-default"
                   classList={{
-                    "border-border-strong-base bg-surface-base-hover": item.state === "current",
-                    "border-icon-success-base/40 bg-surface-base": item.state === "done",
-                    "border-border-weak-base bg-background-base opacity-60": item.state === "locked",
-                    "border-icon-warning-base/40 bg-surface-base": item.state === "warning",
+                    "border-border-strong-base text-text-strong": item.active,
+                    "border-icon-success-base text-text-strong": !item.active && item.done,
+                    "border-border-weak-base text-text-weak": !item.active && !item.done,
+                    "opacity-45": item.locked,
                   }}
                   disabled={item.locked}
                   onClick={() => setStore("step", item.step)}
                 >
-                  <div class="text-13-medium text-text-strong">{item.title}</div>
+                  <div class="text-11-medium truncate">
+                    <Show
+                      when={item.done && !item.active}
+                      fallback={
+                        <>
+                          {index() + 1}. {item.title}
+                        </>
+                      }
+                    >
+                      ✓ {item.title}
+                    </Show>
+                  </div>
                 </button>
               )}
             </For>
           </div>
 
-          <Switch>
-            <Match when={activeStep() === "wsl"}>
-              <div class="rounded-md bg-surface-base p-4 flex flex-col gap-3">
-                <div class="flex items-center justify-between gap-3">
-                  <div class="text-14-medium text-text-strong">{language.t("wsl.server.label")}</div>
-                  <Show when={current()?.runtime && !wslReady() && !current()?.pendingRestart}>
-                    <Button
-                      variant="secondary"
-                      size="large"
-                      disabled={busy()}
-                      onClick={() => void run(() => api.installWsl())}
-                    >
-                      {language.t("wsl.onboarding.installWsl")}
-                    </Button>
-                  </Show>
-                </div>
-                <div class="text-12-regular text-text-weak whitespace-pre-wrap break-words">{wslMessage()}</div>
-                <Show when={current()?.pendingRestart}>
-                  <div class="rounded-md border border-border-weak-base px-3 py-3">
-                    <div class="text-12-regular text-text-warning-base">
-                      {language.t("wsl.onboarding.windowsRestartRequired")}
+          <Show when={activeStep() === "wsl"}>
+            <section>
+              <Show
+                when={!wslReady()}
+                fallback={null}
+              >
+                <div class="rounded-md border border-v2-state-border-danger bg-v2-state-bg-danger/30 px-5 py-5 flex flex-col gap-5">
+                  <div class="flex items-start gap-3">
+                    <div class="mt-0.5 h-5 w-5 shrink-0 rounded-full border-2 border-v2-state-fg-danger text-v2-state-fg-danger flex items-center justify-center text-12-medium">
+                      !
+                    </div>
+                    <div class="min-w-0 flex flex-col gap-2">
+                      <div class="text-12-medium text-text-strong">
+                        {current()?.pendingRestart
+                          ? language.t("wsl.onboarding.restartRequiredTitle")
+                          : language.t("wsl.onboarding.wslNotReady")}
+                      </div>
+                      <div class="max-w-[430px] text-12-regular text-text-weak leading-5">
+                        {current()?.pendingRestart
+                          ? language.t("wsl.onboarding.windowsRestartRequired")
+                          : language.t("wsl.onboarding.required")}
+                      </div>
                     </div>
                   </div>
-                </Show>
-                <div class="flex items-center justify-end">
-                  <Button
-                    variant="secondary"
-                    size="large"
-                    disabled={busy() || !wslReady()}
-                    onClick={() => setStore("step", "distro")}
-                  >
-                    {language.t("wsl.onboarding.next")}
-                  </Button>
-                </div>
-              </div>
-            </Match>
-
-            <Match when={activeStep() === "distro"}>
-              <div class="rounded-md bg-surface-base p-4 flex flex-col gap-3">
-                <div class="flex items-center justify-between gap-3">
-                  <div class="text-14-medium text-text-strong">{language.t("wsl.onboarding.step.distro")}</div>
-                  <Show when={selectedDistro()}>
+                  <div class="flex items-center justify-end gap-3">
+                    <Show when={!current()?.pendingRestart}>
+                      <Button
+                        variant="primary"
+                        size="small"
+                        class="!bg-v2-state-fg-danger !border-v2-state-fg-danger !text-white hover:!bg-v2-state-fg-danger/90"
+                        disabled={busy()}
+                        onClick={() => void run(() => api.installWsl())}
+                      >
+                        {language.t("wsl.onboarding.installWsl")}
+                      </Button>
+                    </Show>
                     <Button
                       variant="ghost"
                       size="small"
+                      icon="refresh"
                       disabled={busy()}
-                      onClick={() => runSelectedDistro((distro) => api.probeDistro(distro))}
+                      onClick={() => void run(() => api.probeRuntime())}
                     >
-                      {language.t("wsl.onboarding.refresh")}
+                      {language.t("wsl.onboarding.checkAgain")}
                     </Button>
-                  </Show>
+                  </div>
                 </div>
-                <div class="text-12-regular text-text-weak whitespace-pre-wrap break-words">{distroMessage()}</div>
+              </Show>
+            </section>
+          </Show>
 
-                <div class="flex flex-col gap-2">
-                  <Show
-                    when={addableInstalledDistros().length > 0}
-                    fallback={
-                      <div class="text-12-regular text-text-weak">
-                        {visibleInstalledDistros().length
-                          ? language.t("wsl.onboarding.allDistrosAdded")
-                          : current()?.runtime?.available
+          <Show when={activeStep() === "distro"}>
+            <Show
+              when={store.installDistroView}
+              fallback={
+                <>
+                  <section class="flex flex-col gap-3">
+                    <div class="flex items-center justify-between gap-3">
+                      <div class="text-12-medium text-text-weak">{language.t("wsl.onboarding.installedDistros")}</div>
+                      <Show when={wslReady()}>
+                        <Button
+                          variant="ghost"
+                          size="small"
+                          icon="refresh"
+                          disabled={busy()}
+                          onClick={() => void run(() => api.refreshDistros())}
+                        >
+                          {language.t("wsl.onboarding.checkAgain")}
+                        </Button>
+                      </Show>
+                    </div>
+                    <Show
+                      when={visibleInstalledDistros().length > 0}
+                      fallback={
+                        <div class="rounded-md border border-border-weak-base px-3 py-3 text-12-regular text-text-weak">
+                          {current()?.runtime?.available
                             ? language.t("wsl.onboarding.noDistros")
                             : language.t("wsl.onboarding.checkingDistros")}
-                      </div>
-                    }
-                  >
-                    <For each={addableInstalledDistros()}>
-                      {(item) => (
-                        <button
-                          type="button"
-                          class="rounded-md border border-border-weak-base px-3 py-2 text-left transition-colors"
-                          classList={{ "bg-surface-raised-base": selectedDistro() === item.name }}
-                          onClick={() => selectDistro(item.name)}
-                        >
-                          <div class="text-13-medium text-text-strong">{item.name}</div>
-                          <Show when={item.isDefault}>
-                            <div class="text-12-regular text-text-weak">{language.t("common.default")}</div>
-                          </Show>
-                        </button>
-                      )}
-                    </For>
-                  </Show>
-                </div>
-
-                <Show when={installableDistros().length > 0}>
-                  <div class="rounded-md border border-border-weak-base p-2 flex flex-col gap-2">
-                    <div class="px-1 flex items-center justify-between gap-3">
-                      <div class="text-12-medium text-text-weak">{language.t("wsl.onboarding.install")}</div>
-                      <div class="flex items-center gap-2 shrink-0">
-                        <Show when={installingDistro()}>
-                          <Spinner class="h-4 w-4 text-icon-info-base shrink-0" />
-                        </Show>
-                        <Button
-                          variant="secondary"
-                          size="small"
-                          disabled={busy() || !installTarget()}
-                          onClick={() => void run(() => api.installDistro(installTarget()!.name))}
-                        >
-                          {installingDistro()
-                            ? language.t("wsl.onboarding.installing")
-                            : language.t("wsl.onboarding.install")}
-                        </Button>
-                      </div>
-                    </div>
-                    <div
-                      role="radiogroup"
-                      aria-label={language.t("wsl.onboarding.installDistro")}
-                      class="max-h-52 overflow-y-auto rounded-md bg-background-base"
+                        </div>
+                      }
                     >
-                      <For each={installableDistros()}>
-                        {(item) => {
-                          const selected = () => installTarget()?.name === item.name
-                          return (
-                            <button
-                              type="button"
-                              role="radio"
-                              aria-checked={selected()}
-                              disabled={busy()}
-                              class="w-full px-3 py-2 flex items-center gap-3 text-left border-b border-border-weak-base last:border-b-0 transition-colors"
-                              classList={{
-                                "bg-surface-raised-base": selected(),
-                                "hover:bg-surface-base": !selected(),
-                              }}
-                              onClick={() => setStore("installTarget", item.name)}
-                            >
-                              <div
-                                class="mt-0.5 h-4 w-4 rounded-full border border-border-strong-base flex items-center justify-center shrink-0"
-                                classList={{ "border-text-strong": selected() }}
-                              >
-                                <div class="h-2 w-2 rounded-full bg-text-strong" classList={{ hidden: !selected() }} />
+                      <div class="overflow-hidden rounded-md border border-border-weak-base">
+                        <For each={visibleInstalledDistros()}>
+                          {(item) => {
+                            const alreadyAdded = () => existingServerDistros().has(item.name)
+                            const selected = () => selectedDistro() === item.name
+                            const probe = () => current()?.distroProbes[item.name] ?? null
+                            const missingTools = () => (probe()?.canExecute ? missingToolNames(probe()!) : [])
+                            const ready = () =>
+                              !alreadyAdded() &&
+                              item.version !== 1 &&
+                              !!probe() &&
+                              probe()!.canExecute &&
+                              missingTools().length === 0
+                            const needsAttention = () =>
+                              !alreadyAdded() && (item.version === 1 || (!!probe() && !ready()))
+                            const statusBadge = () => {
+                              if (ready()) return language.t("wsl.onboarding.readyStatus")
+                              if (!needsAttention()) return null
+                              if (item.version === 1) return language.t("wsl.onboarding.wsl1")
+                              if (!probe()?.canExecute) return language.t("wsl.onboarding.needsSetup")
+                              if (missingTools().length === 1) {
+                                return language.t("wsl.onboarding.missingToolBadge", { tool: missingTools()[0]! })
+                              }
+                              return language.t("wsl.onboarding.missingToolsBadge", { count: missingTools().length })
+                            }
+                            const meta = () => {
+                              if (alreadyAdded()) return language.t("wsl.onboarding.alreadyAddedToOpencode")
+                              if (selected() && current()?.job?.kind === "probe-distro")
+                                return language.t("wsl.onboarding.checkingDistro", { distro: item.name })
+                              const parts = [
+                                ready() ? language.t("wsl.onboarding.readyStatus") : null,
+                                item.version === 2
+                                  ? language.t("wsl.onboarding.wsl2")
+                                  : item.version === 1
+                                    ? language.t("wsl.onboarding.wsl1")
+                                    : null,
+                                missingTools().length > 0
+                                  ? language.t("wsl.onboarding.missingToolsMeta", {
+                                      tools: formatToolList(missingTools()),
+                                    })
+                                  : null,
+                                probe() && !probe()!.canExecute ? language.t("wsl.onboarding.needsSetup") : null,
+                              ].filter((value): value is string => !!value)
+                              return parts.join(" - ") || language.t("wsl.onboarding.installed")
+                            }
+                            const selectReadyDistro = () => {
+                              if (!ready() || busy()) return
+                              selectDistro(item.name)
+                            }
+                            return (
+                              <div class="border-b border-border-weak-base last:border-b-0">
+                                <div
+                                  role={ready() ? "button" : undefined}
+                                  tabIndex={ready() ? 0 : undefined}
+                                  aria-disabled={!ready() || busy() ? true : undefined}
+                                  class="min-w-0 px-4 py-3 transition-colors"
+                                  classList={{
+                                    "cursor-pointer hover:bg-surface-base-hover": ready() && !busy(),
+                                  }}
+                                  onClick={selectReadyDistro}
+                                  onKeyDown={(event) => {
+                                    if (!ready() || busy()) return
+                                    if (event.key !== "Enter" && event.key !== " ") return
+                                    event.preventDefault()
+                                    selectReadyDistro()
+                                  }}
+                                >
+                                  <div class="flex min-w-0 items-center justify-between gap-4">
+                                    <div class="min-w-0 flex items-start gap-3">
+                                      <div
+                                        class="mt-0.5 h-4 w-4 shrink-0 rounded-full border border-border-strong-base flex items-center justify-center"
+                                        classList={{
+                                          "border-icon-success-base": selected() && !alreadyAdded(),
+                                        }}
+                                        aria-hidden="true"
+                                      >
+                                        <div
+                                          class="h-2 w-2 rounded-full bg-icon-success-base"
+                                          classList={{ hidden: !selected() || alreadyAdded() }}
+                                        />
+                                      </div>
+                                      <div class="min-w-0 flex flex-col gap-1">
+                                        <div class="flex min-w-0 items-center gap-3">
+                                          <div class="truncate text-12-medium text-text-strong">{item.name}</div>
+                                          <Show when={!alreadyAdded() && statusBadge()}>
+                                            {(label) => (
+                                              <span
+                                                class="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-11-medium"
+                                                classList={{
+                                                  "border-v2-state-border-warning bg-v2-state-fg-warning/10 text-v2-state-fg-warning":
+                                                    needsAttention(),
+                                                  "border-v2-state-border-success bg-v2-state-bg-success text-icon-success-base":
+                                                    ready(),
+                                                }}
+                                              >
+                                                <Show when={needsAttention() && missingTools().length === 1}>
+                                                  <span class="flex h-3.5 w-3.5 items-center justify-center rounded-full border border-current text-10-medium">
+                                                    !
+                                                  </span>
+                                                </Show>
+                                                {label()}
+                                              </span>
+                                            )}
+                                          </Show>
+                                        </div>
+                                        <div class="text-11-regular text-text-weak truncate">{meta()}</div>
+                                      </div>
+                                    </div>
+                                    <div class="shrink-0 text-right">
+                                      <Show when={alreadyAdded()}>
+                                        <span class="text-12-regular text-text-weak">
+                                          {language.t("wsl.onboarding.alreadyAdded")}
+                                        </span>
+                                      </Show>
+                                      <Show when={!alreadyAdded() && ready()}>
+                                        <Icon name="chevron-right" size="small" class="text-text-weak" />
+                                      </Show>
+                                    </div>
+                                  </div>
+                                </div>
                               </div>
-                              <div class="min-w-0 flex-1 text-13-medium text-text-strong truncate">{item.label}</div>
-                            </button>
-                          )
-                        }}
-                      </For>
-                    </div>
-                  </div>
-                </Show>
-
-                <Show when={selectedInstalled()?.version === 1 || distroUnavailableMessage() || distroMissingTools()}>
-                  <div class="rounded-md border border-border-weak-base px-3 py-3 flex flex-col gap-1">
-                    <Show when={selectedInstalled()?.version === 1}>
-                      <div class="text-12-regular text-text-warning-base">
-                        {language.t("wsl.onboarding.wsl2Required")}
+                            )
+                          }}
+                        </For>
                       </div>
                     </Show>
-                    <Show when={distroUnavailableMessage()}>
-                      {(message) => <div class="text-12-regular text-text-warning-base">{message()}</div>}
+
+                    <Show when={visibleInstalledDistros().length > 0 && addableInstalledDistros().length === 0}>
+                      <div class="text-12-regular text-text-weak">{language.t("wsl.onboarding.allDistrosAdded")}</div>
                     </Show>
-                    <Show when={distroMissingTools()}>
-                      <div class="text-12-regular text-text-warning-base">
-                        {language.t("wsl.onboarding.toolsRequired")}
+                  </section>
+
+                  <Show when={installableDistros().length > 0}>
+                    <section class="rounded-md border border-border-weak-base px-3 py-3 flex items-center justify-between gap-3">
+                      <div class="min-w-0 flex items-center gap-3">
+                        <Icon name="download" size="small" class="shrink-0 text-text-weak" />
+                        <div class="min-w-0 flex flex-col gap-1">
+                          <div class="text-12-medium text-text-strong">
+                            {language.t("wsl.onboarding.needAnotherDistro")}
+                          </div>
+                          <div class="text-11-regular text-text-weak leading-4">
+                            {language.t("wsl.onboarding.installDistroDescription")}
+                          </div>
+                        </div>
                       </div>
-                    </Show>
-                  </div>
-                </Show>
-
-                <div class="flex items-center gap-2">
-                  <Button
-                    variant="secondary"
-                    size="large"
-                    disabled={busy() || !selectedInstalled()}
-                    onClick={() => runSelectedDistro((distro) => api.openTerminal(distro))}
-                  >
-                    {language.t("wsl.onboarding.openTerminal")}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="large"
-                    disabled={busy() || !selectedDistro()}
-                    onClick={() => runSelectedDistro((distro) => api.probeDistro(distro))}
-                  >
-                    {language.t("wsl.onboarding.refresh")}
-                  </Button>
-                </div>
-
-                <div class="flex items-center justify-end">
-                  <Button
-                    variant="secondary"
-                    size="large"
-                    disabled={busy() || !selectedDistro() || !distroReady()}
-                    onClick={openOpencodeStep}
-                  >
-                    {language.t("wsl.onboarding.next")}
-                  </Button>
-                </div>
-              </div>
-            </Match>
-
-            <Match when={activeStep() === "opencode"}>
-              <div class="rounded-md bg-surface-base p-4 flex flex-col gap-3">
-                <div class="flex items-center justify-between gap-3">
-                  <div class="text-14-medium text-text-strong">{language.t("wsl.onboarding.step.opencode")}</div>
-                  <div class="flex items-center gap-2">
-                    <Show when={selectedDistro()}>
-                      <Button
-                        variant="ghost"
-                        size="large"
-                        disabled={busy()}
-                        onClick={() => runSelectedDistro((distro) => api.probeOpencode(distro))}
-                      >
-                        {language.t("wsl.onboarding.refresh")}
-                      </Button>
-                    </Show>
-                    <Show when={!opencodeReady() || opencodeCheck()?.matchesDesktop === false}>
                       <Button
                         variant="secondary"
-                        size="large"
-                        disabled={busy()}
+                        size="small"
+                        onClick={() => {
+                          setStore("installDistroSearch", "")
+                          setStore("installDistroView", true)
+                        }}
+                      >
+                        {language.t("wsl.onboarding.installDistroAction")}
+                      </Button>
+                    </section>
+                  </Show>
+                </>
+              }
+            >
+              <section class="flex min-h-0 flex-1 flex-col gap-3">
+                <p class="text-12-regular text-text-weak leading-5">{language.t("wsl.onboarding.installDistroIntro")}</p>
+                <label class="flex h-7 shrink-0 items-center rounded-md border border-border-weak-base bg-input-base">
+                  <span class="sr-only">{language.t("wsl.onboarding.searchDistros")}</span>
+                  <span class="flex h-full w-7 shrink-0 items-center justify-center">
+                    <Icon name="magnifying-glass" size="small" class="text-text-weak" />
+                  </span>
+                  <input
+                    type="text"
+                    value={store.installDistroSearch}
+                    onInput={(event) => setStore("installDistroSearch", event.currentTarget.value)}
+                    placeholder={language.t("wsl.onboarding.searchDistros")}
+                    spellcheck={false}
+                    autocomplete="off"
+                    autocapitalize="off"
+                    class="h-full min-w-0 flex-1 bg-transparent pr-3 text-12-regular text-text-strong outline-none placeholder:text-text-weak"
+                  />
+                </label>
+                <div class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-md border border-border-weak-base">
+                  <div class="flex h-7 shrink-0 items-center border-b border-border-weak-base px-3 text-11-regular text-text-weak">
+                    <span>{language.t("wsl.onboarding.availableDistros")}</span>
+                  </div>
+                  <div class="min-h-0 flex-1 overflow-y-auto">
+                    <Show
+                      when={filteredInstallableDistros().length > 0}
+                      fallback={
+                        <div class="flex min-h-40 flex-col items-center justify-center gap-1 px-6 py-8 text-center">
+                          <div class="text-12-medium text-text-strong">
+                            {language.t("wsl.onboarding.noMatchingDistros")}
+                          </div>
+                          <div class="text-11-regular text-text-weak">
+                            {language.t("wsl.onboarding.noMatchingDistrosHint")}
+                          </div>
+                        </div>
+                      }
+                    >
+                      <For each={filteredInstallableDistros()}>
+                        {(item, index) => (
+                          <div class="min-h-[46px] px-3 py-1.5 flex items-center justify-between gap-3 border-b border-border-weak-base last:border-b-0">
+                            <div class="min-w-0 flex items-center gap-3">
+                              <WslDistroIcon name={item.name} label={item.label} class="h-7 w-7" />
+                              <div class="min-w-0 flex flex-col gap-0.5">
+                                <div class="flex min-w-0 items-center gap-2">
+                                  <span class="text-12-medium text-text-strong truncate">{item.label}</span>
+                                  <Show when={index() === 0 && !store.installDistroSearch.trim()}>
+                                    <span class="rounded bg-icon-success-base/15 px-2 py-0.5 text-12-medium text-icon-success-base">
+                                      {language.t("dialog.provider.tag.recommended")}
+                                    </span>
+                                  </Show>
+                                </div>
+                                <div class="text-11-regular text-text-weak truncate">
+                                  <Show when={installingDistro(item.name)} fallback={item.name}>
+                                    {language.t("wsl.onboarding.installing")}
+                                  </Show>
+                                </div>
+                              </div>
+                            </div>
+                            <Button
+                              variant="secondary"
+                              size="small"
+                              disabled={busy()}
+                              onClick={() => installDistro(item.name)}
+                            >
+                              <Show when={installingDistro(item.name)}>
+                                <Spinner class="size-4 shrink-0" />
+                              </Show>
+                              {installingDistro(item.name)
+                                ? language.t("wsl.onboarding.installing")
+                                : language.t("wsl.onboarding.install")}
+                            </Button>
+                          </div>
+                        )}
+                      </For>
+                    </Show>
+                  </div>
+                </div>
+              </section>
+            </Show>
+          </Show>
+
+          <Show when={activeStep() === "opencode"}>
+            <section class="flex flex-col gap-3">
+              <div class="text-13-medium text-text-strong">{language.t("wsl.onboarding.step.opencode")}</div>
+              <div
+                class="rounded-md border px-3 py-3 flex items-center gap-3"
+                classList={{
+                  "border-v2-state-border-success bg-v2-state-bg-success": opencodeStepState() === "ready",
+                  "border-v2-state-border-warning bg-v2-state-bg-warning":
+                    opencodeStepState() === "update" ||
+                    opencodeStepState() === "missing" ||
+                    opencodeStepState() === "error",
+                  "border-border-weak-base bg-background-base":
+                    opencodeStepState() === "checking" || opencodeStepState() === "working",
+                }}
+              >
+                <Show
+                  when={opencodeStepState() === "ready"}
+                  fallback={
+                    <Show
+                      when={opencodeStepState() === "checking" || opencodeStepState() === "working"}
+                      fallback={
+                        <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2 border-v2-state-fg-warning text-12-medium text-v2-state-fg-warning">
+                          !
+                        </span>
+                      }
+                    >
+                      <Spinner class="size-4 shrink-0" />
+                    </Show>
+                  }
+                >
+                  <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-v2-state-fg-success">
+                    <svg class="h-3 w-3" viewBox="0 0 12 12" aria-hidden="true">
+                      <path
+                        d="M2.5 6.25L5 8.5L9.5 3.5"
+                        fill="none"
+                        stroke="#fff"
+                        stroke-width="1.75"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                  </span>
+                </Show>
+                <div class="min-w-0 text-12-medium text-text-strong">{opencodeStatusText()}</div>
+              </div>
+
+              <div class="overflow-hidden rounded-md border border-border-weak-base">
+                <div class="flex h-10 items-center justify-between gap-3 border-b border-border-weak-base px-3">
+                  <span class="text-12-regular text-text-weak">
+                    {language.t("wsl.onboarding.opencodeSelectedDistro")}
+                  </span>
+                  <span class="min-w-0 truncate text-right text-12-medium text-text-strong">
+                    {selectedDistro() ?? language.t("wsl.onboarding.selectedDistro")}
+                  </span>
+                </div>
+                <For each={opencodeDetailRows()}>
+                  {(row) => (
+                    <div class="flex h-10 items-center justify-between gap-3 border-b border-border-weak-base px-3 last:border-b-0">
+                      <span class="text-12-regular text-text-weak">{row.label}</span>
+                      <span class="min-w-0 truncate text-right text-12-medium text-text-strong">{row.value}</span>
+                    </div>
+                  )}
+                </For>
+                <div class="flex min-h-12 items-center justify-between gap-3 border-t border-border-weak-base px-3 py-2">
+                  <div>
+                    <Show when={opencodeStepState() === "missing" || opencodeStepState() === "update"}>
+                      <Button
+                        variant="primary"
+                        size="normal"
+                        class={
+                          installingOpencode()
+                            ? undefined
+                            : "!border-v2-state-fg-success !bg-v2-state-fg-success !text-white hover:!bg-v2-state-fg-success/90"
+                        }
+                        disabled={busy() || !selectedDistro() || !distroReady()}
                         onClick={() => runSelectedDistro((distro) => api.installOpencode(distro))}
                       >
                         <Show when={installingOpencode()}>
                           <Spinner class="size-4 shrink-0" />
                         </Show>
-                        {opencodeCheck()?.resolvedPath
-                          ? language.t("wsl.onboarding.updateOpencode")
-                          : language.t("wsl.onboarding.installOpencode")}
+                        <Show
+                          when={!installingOpencode()}
+                          fallback={
+                            opencodeCheck()?.resolvedPath
+                              ? language.t("wsl.onboarding.updatingOpencode")
+                              : language.t("wsl.onboarding.installing")
+                          }
+                        >
+                          {opencodeInstallLabel()}
+                        </Show>
                       </Button>
                     </Show>
                   </div>
+                  <Button
+                    variant="secondary"
+                    size="normal"
+                    icon="refresh"
+                    disabled={busy() || !selectedDistro() || !distroReady()}
+                    onClick={() => runSelectedDistro((distro) => api.probeOpencode(distro))}
+                  >
+                    {language.t("wsl.onboarding.checkAgain")}
+                  </Button>
                 </div>
-                <div class="text-12-regular text-text-weak whitespace-pre-wrap break-words">{opencodeMessage()}</div>
-                <Show when={opencodeCheck()?.matchesDesktop === false ? opencodeCheck() : null}>
-                  {(check) => (
-                    <div class="rounded-md border border-border-weak-base px-3 py-3 flex flex-col gap-1">
-                      <div class="text-12-regular text-text-weak">
-                        {language.t("wsl.onboarding.path", {
-                          path: check().resolvedPath ?? language.t("wsl.onboarding.notFound"),
-                        })}
-                      </div>
-                      <div class="text-12-regular text-text-weak">
-                        {language.t("wsl.onboarding.version", {
-                          version: check().version ?? language.t("wsl.onboarding.unknown"),
-                        })}
-                        <Show when={check().expectedVersion}>
-                          {(expected) => (
-                            <span>{` · ${language.t("wsl.onboarding.desktopVersion", { version: expected() })}`}</span>
-                          )}
-                        </Show>
-                      </div>
-                      <div class="text-12-regular text-text-warning-base">
-                        {language.t("wsl.onboarding.versionMismatch")}
-                      </div>
-                    </div>
-                  )}
+              </div>
+              <div class="text-12-regular text-text-weak">{opencodeHelperText()}</div>
+            </section>
+          </Show>
+
+          <div class="mt-auto flex items-end justify-between gap-3 pt-5">
+            <div>
+              <Show when={activeStepIndex() > 0}>
+                <Button variant="ghost" size="small" disabled={store.adding} onClick={back}>
+                  {language.t("wsl.onboarding.back")}
+                </Button>
+              </Show>
+            </div>
+            <div class="flex min-w-0 flex-col items-end gap-1">
+              <Show when={!store.installDistroView && activeStep() !== "opencode" && primaryDisabled() && primaryHelper()}>
+                {(message) => <div class="max-w-80 text-right text-11-regular text-text-weak">{message()}</div>}
+              </Show>
+              <div class="flex items-center justify-end gap-2">
+                <Button variant="ghost" size="small" disabled={store.adding} onClick={cancel}>
+                  {language.t("common.cancel")}
+                </Button>
+                <Show when={!store.installDistroView}>
+                  <Button
+                    variant={activeStep() === "opencode" ? "primary" : "secondary"}
+                    size="small"
+                    class={
+                      activeStep() === "opencode" && !primaryDisabled()
+                        ? "!border-v2-state-fg-success !bg-v2-state-fg-success !text-white hover:!bg-v2-state-fg-success/90"
+                        : undefined
+                    }
+                    disabled={primaryDisabled()}
+                    onClick={runPrimaryAction}
+                  >
+                    <Show when={store.adding}>
+                      <Spinner class="size-4 shrink-0" />
+                    </Show>
+                    {store.adding ? language.t("wsl.onboarding.adding") : primaryLabel()}
+                  </Button>
                 </Show>
               </div>
-            </Match>
-          </Switch>
-
-          <Show when={activeStep() === "opencode" && allReady() && selectedDistro()}>
-            <div class="flex items-center justify-end gap-2">
-              <Button variant="ghost" size="large" disabled={store.adding} onClick={() => dialog.close()}>
-                {language.t("common.cancel")}
-              </Button>
-              <Button variant="primary" size="large" disabled={addDisabled()} onClick={() => void finish()}>
-                {store.adding ? language.t("wsl.onboarding.adding") : language.t("wsl.server.add")}
-              </Button>
             </div>
-          </Show>
+          </div>
         </Show>
       </Show>
     </div>
@@ -620,4 +955,19 @@ function requestError(language: ReturnType<typeof useLanguage>, err: unknown) {
     title: language.t("common.requestFailed"),
     description: err instanceof Error ? err.message : String(err),
   })
+}
+
+function missingToolNames(probe: WslDistroProbe) {
+  return [
+    probe.hasBash ? null : "bash",
+    probe.hasCurl ? null : "curl",
+  ].filter((tool): tool is string => !!tool)
+}
+
+function formatToolList(tools: string[]) {
+  return tools.join(", ")
+}
+
+function normalizeDistroSearch(value: string) {
+  return value.toLowerCase().replaceAll(/[-_]+/g, " ").trim()
 }

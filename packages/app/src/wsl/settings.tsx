@@ -1,7 +1,5 @@
-import { useDialog } from "@opencode-ai/ui/context/dialog"
 import { Tag } from "@opencode-ai/ui/v2/badge-v2"
 import { ButtonV2 } from "@opencode-ai/ui/v2/button-v2"
-import { Dialog } from "@opencode-ai/ui/v2/dialog-v2"
 import { Icon as IconV2 } from "@opencode-ai/ui/v2/icon"
 import { IconButtonV2 } from "@opencode-ai/ui/v2/icon-button-v2"
 import { MenuV2 } from "@opencode-ai/ui/v2/menu-v2"
@@ -14,7 +12,6 @@ import { useLanguage } from "@/context/language"
 import { usePlatform } from "@/context/platform"
 import { ServerConnection } from "@/context/server"
 import { showToast } from "@/utils/toast"
-import { DialogAddWslServer } from "./dialog-add-server"
 import { useWslServers } from "./context"
 import { wslOpencodeAction, wslRuntimeRetryable } from "./settings-model"
 
@@ -22,26 +19,6 @@ type Controller = ReturnType<typeof useServerManagementController>
 
 export function isWslServer(server: ServerConnection.Any) {
   return server.type === "sidecar" && server.variant === "wsl"
-}
-
-export function WslAddServerButton() {
-  const platform = usePlatform()
-  const dialog = useDialog()
-  const language = useLanguage()
-  const openAdd = () => {
-    dialog.push(() => (
-      <Dialog title={language.t("wsl.server.add")} size="large" fit class="settings-v2-wsl-dialog">
-        <DialogAddWslServer />
-      </Dialog>
-    ))
-  }
-  return (
-    <Show when={platform.wslServers}>
-      <ButtonV2 variant="ghost-muted" icon="plus" onClick={openAdd}>
-        {language.t("wsl.server.addShort")}
-      </ButtonV2>
-    </Show>
-  )
 }
 
 export function useFilteredWslServers(filter: Accessor<string>) {
@@ -59,6 +36,7 @@ export function useFilteredWslServers(filter: Accessor<string>) {
 export function WslServerSettings(props: {
   controller: Controller
   servers: ReturnType<typeof useFilteredWslServers>
+  onEdit: (item: ReturnType<ReturnType<typeof useFilteredWslServers>>[number]) => void
 }) {
   const platform = usePlatform()
   const language = useLanguage()
@@ -100,6 +78,7 @@ export function WslServerSettings(props: {
                   </span>
                   <span class="settings-v2-servers-meta">
                     <Show when={check()?.version}>{(version) => `v${version()}`}</Show>
+                    <Show when={item.config.port}>{(port) => ` · ${language.t("wsl.server.access.portMeta", { port: port() })}`}</Show>
                   </span>
                 </div>
               </div>
@@ -135,6 +114,9 @@ export function WslServerSettings(props: {
                             {language.t("wsl.server.retryStart")}
                           </MenuV2.Item>
                         </Show>
+                        <MenuV2.Item onSelect={() => props.onEdit(item)}>
+                          {language.t("dialog.server.menu.edit")}
+                        </MenuV2.Item>
                         <Show when={props.controller.canDefault() && props.controller.defaultKey() !== key}>
                           <MenuV2.Item onSelect={() => props.controller.setDefault(key)}>
                             {language.t("dialog.server.menu.default")}
