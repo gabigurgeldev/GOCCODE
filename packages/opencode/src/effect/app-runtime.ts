@@ -29,6 +29,7 @@ import { SessionCompaction } from "@/session/compaction"
 import { SessionRevert } from "@/session/revert"
 import { SessionSummary } from "@/session/summary"
 import { SessionPrompt } from "@/session/prompt"
+import { Interrupt } from "@/session/interrupt"
 import { Instruction } from "@/session/instruction"
 import { LLM } from "@/session/llm"
 import { LSP } from "@/lsp/lsp"
@@ -51,8 +52,21 @@ import { memoMap } from "@opencode-ai/core/effect/memo-map"
 import { BackgroundJob } from "@/background/job"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { S2SPoller } from "@/s2s/poller"
+import { S2SStore } from "@/s2s/store"
 
-export const AppLayer = Layer.mergeAll(
+// S2S leaf layers (S2SStore + S2SPoller) live in a sub-merge that is
+// provided TO the main AppLayer, satisfying the poller's requirements
+// (RuntimeFlags, S2SStore, Messaging, Session, SessionStatus,
+// SessionPrompt — all of which are exported by the main AppLayer).
+// This keeps S2SPoller out of the ToolRegistry dependency chain
+// (which would create a SessionPrompt → ToolRegistry → Messaging →
+// SessionPrompt cycle) and matches the memory-#213 rule that the
+// poller belongs in the long-lived AppLayer rather than the per-tool
+// layer graph.
+const s2sLeaf = Layer.mergeAll(S2SStore.defaultLayer, S2SPoller.layer)
+
+const mainApp = Layer.mergeAll(
   Npm.defaultLayer,
   FSUtil.defaultLayer,
   Database.defaultLayer,
@@ -83,6 +97,7 @@ export const AppLayer = Layer.mergeAll(
   SessionRevert.defaultLayer,
   SessionSummary.defaultLayer,
   SessionPrompt.defaultLayer,
+  Interrupt.defaultLayer,
   Instruction.defaultLayer,
   LLM.defaultLayer,
   LSP.defaultLayer,
@@ -104,6 +119,31 @@ export const AppLayer = Layer.mergeAll(
   Layer.provideMerge(InstanceLayer.layer),
   Layer.provideMerge(Observability.layer),
 )
+
+// The poller requires services provided by mainApp (RuntimeFlags,
+// S2SStore, Messaging, Session, SessionStatus, SessionPrompt).
+// `s2sLeaf.pipe(Layer.provideMerge(mainApp))` is the right direction:
+// provide mainApp's services to s2sLeaf (satisfying s2sLeaf's deps),
+// then merge. The result exposes s2sLeaf's services (S2SStore +
+// S2SPoller) on top of mainApp's. Same as the in-mergeAll variant
+// functionally, but keeps tsgo's variadic-tuple inference under its
+// depth limit (47 vs 49 in one mergeAll would otherwise cascade into
+// `Effect<…, never, never>` inference failures at the test boundaries).
+// `as Layer.Layer<unknown, never, never>` narrows the AppLayer's
+// Requirement type to `never` at the export, matching the runtime
+// invariant: every dependency of s2sLeaf is satisfied by mainApp
+// (which is itself closed via the bottom pipe). Without this,
+// downstream callers (notably test/server/httpapi-exercise/index.ts)
+// infer wider requirements from AppLayer's static Requirement type
+// and the `Effect.runPromise` strict-`never` signature rejects them.
+// The Success type is intentionally widened to `unknown` so CLI
+// handlers that expect a specific service in their environment type
+// still see AppLayer's real Service shape via the AppServices export
+// below (a previous attempt to assert Success `never` broke CLI
+// command signatures — see friction note in the task-5 return).
+export const AppLayer = s2sLeaf.pipe(
+  Layer.provideMerge(mainApp),
+) as Layer.Layer<unknown, never, never>
 
 const rt = ManagedRuntime.make(AppLayer, { memoMap })
 type Runtime = Pick<typeof rt, "runSync" | "runPromise" | "runPromiseExit" | "runFork" | "runCallback" | "dispose">

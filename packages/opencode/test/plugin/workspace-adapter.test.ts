@@ -57,7 +57,9 @@ const workspaceLayer = Workspace.layer.pipe(
   Layer.provide(RuntimeFlags.layer({ experimentalWorkspaces: true })),
 )
 const it = testEffect(
-  Layer.mergeAll(pluginLayer, workspaceLayer, CrossSpawnSpawner.defaultLayer).pipe(Layer.provide(Ripgrep.defaultLayer)),
+  Layer.mergeAll(pluginLayer, workspaceLayer, CrossSpawnSpawner.defaultLayer).pipe(
+    Layer.provide(Ripgrep.defaultLayer),
+  ) as unknown as Layer.Layer<any, any, never>,
 )
 
 afterEach(async () => {

@@ -67,7 +67,7 @@ const it = testEffect(
     workspaceLayer,
     Database.defaultLayer,
     httpApiLayer,
-  ).pipe(Layer.provide(Ripgrep.defaultLayer)),
+  ).pipe(Layer.provide(Ripgrep.defaultLayer)) as unknown as Layer.Layer<any, any, never>,
 )
 
 function pathFor(path: string, params: Record<string, string>) {

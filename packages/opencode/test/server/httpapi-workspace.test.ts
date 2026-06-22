@@ -35,7 +35,7 @@ const it = testEffect(
     InstanceStore.defaultLayer.pipe(Layer.provide(InstanceBootstrap.defaultLayer)),
     Database.defaultLayer,
     httpApiLayer,
-  ).pipe(Layer.provide(Ripgrep.defaultLayer)),
+  ).pipe(Layer.provide(Ripgrep.defaultLayer)) as unknown as Layer.Layer<any, any, never>,
 )
 
 function request(path: string, directory: string, init: RequestInit = {}) {

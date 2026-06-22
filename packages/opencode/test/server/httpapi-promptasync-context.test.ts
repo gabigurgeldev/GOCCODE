@@ -59,7 +59,7 @@ const it = testEffect(
     InstanceLayer.layer,
     Project.defaultLayer,
     workspaceLayer,
-  ).pipe(Layer.provide(Ripgrep.defaultLayer)),
+  ).pipe(Layer.provide(Ripgrep.defaultLayer)) as unknown as Layer.Layer<any, any, never>,
 )
 
 const instanceContextTestLayer = Layer.mergeAll(
