@@ -633,7 +633,9 @@ export const layer = Layer.effect(
       const config = cfg.mcp ?? {}
       const defaultTimeout = cfg.experimental?.mcp_timeout
 
-      for (const [clientName, client] of Object.entries(s.clients)) {
+      for (const [clientName, client] of Object.entries(s.clients).sort(
+        ([a], [b]) => McpCatalog.sanitize(a).localeCompare(McpCatalog.sanitize(b)) || a.localeCompare(b),
+      )) {
         if (s.status[clientName]?.status !== "connected") continue
         const mcpConfig = config[clientName]
         const listed = s.defs[clientName]
@@ -642,7 +644,10 @@ export const layer = Layer.effect(
           continue
         }
         const timeout = requestTimeout(s, clientName, mcpConfig, defaultTimeout)
-        for (const mcpTool of listed) {
+        for (const mcpTool of [...listed].sort(
+          (a, b) =>
+            McpCatalog.sanitize(a.name).localeCompare(McpCatalog.sanitize(b.name)) || a.name.localeCompare(b.name),
+        )) {
           const key = McpCatalog.sanitize(clientName) + "_" + McpCatalog.sanitize(mcpTool.name)
           result[key] = McpCatalog.convertTool(mcpTool, client, timeout)
         }
