@@ -68,7 +68,7 @@ export class LocationServiceMap extends LayerMap.Service<LocationServiceMap>()("
       PluginBoot.locationLayer,
       ProjectCopy.locationLayer,
       FileSystem.locationLayer,
-      Watcher.locationLayer,
+      Watcher.ServiceMap.get({ directory: ref.directory }),
       Pty.locationLayer,
       SkillV2.locationLayer,
       systemContext,
@@ -143,5 +143,6 @@ export class LocationServiceMap extends LayerMap.Service<LocationServiceMap>()("
     FetchHttpClient.layer,
     ToolOutputStore.defaultCleanupLayer,
     ApplicationTools.layer,
+    Watcher.ServiceMap.layer,
   ],
 }) {}
