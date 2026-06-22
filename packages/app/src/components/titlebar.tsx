@@ -533,6 +533,7 @@ export function Titlebar(props: { update?: TitlebarUpdate }) {
                                 ref={ref}
                                 href={`/${params.dir}/session`}
                                 title={language.t("command.session.new")}
+                                onNavigate={() => navigate(`/${params.dir}/session`)}
                                 onClose={() => {
                                   const tab = tabsStore.at(-1)
                                   if (tab) tabs.select(tab)
@@ -563,8 +564,7 @@ export function Titlebar(props: { update?: TitlebarUpdate }) {
                     size="large"
                     class="shrink-0"
                     icon={<IconV2 name="plus" />}
-                    as="a"
-                    href={newSessionHref()}
+                    onClick={() => navigate(newSessionHref())}
                     aria-label={language.t("command.session.new")}
                   />
                 </Show>
@@ -960,7 +960,13 @@ function DraftTabItem(props: {
   )
 }
 
-function NewSessionTabItem(props: { ref?: HTMLDivElement; href: string; title: string; onClose: () => void }) {
+function NewSessionTabItem(props: {
+  ref?: HTMLDivElement
+  href: string
+  title: string
+  onNavigate: () => void
+  onClose: () => void
+}) {
   const closeTab = (event: MouseEvent) => {
     event.preventDefault()
     event.stopPropagation()
@@ -977,6 +983,10 @@ function NewSessionTabItem(props: { ref?: HTMLDivElement; href: string; title: s
     >
       <a
         href={props.href}
+        onClick={(event) => {
+          event.preventDefault()
+          props.onNavigate()
+        }}
         aria-current="page"
         class="flex h-full min-w-0 flex-1 flex-row items-center gap-1.5 overflow-hidden text-[13px] font-medium leading-5 text-[var(--v2-text-text-base)]"
       >
