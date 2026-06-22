@@ -6,7 +6,7 @@ import { ModelsDev } from "@opencode-ai/core/models-dev"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Global } from "@opencode-ai/core/global"
-import { disposeAllInstances, provideInstanceEffect, tmpdirScoped, TestInstance } from "../fixture/fixture"
+import { disposeAllInstances, provideInstanceEffect, tmpdir, tmpdirScoped, TestInstance } from "../fixture/fixture"
 import { markPluginDependenciesReady } from "../fixture/plugin"
 import { Auth } from "@/auth"
 import { Config } from "@/config/config"
@@ -68,6 +68,13 @@ const providerLayer = (flags: Partial<RuntimeFlags.Info> = {}) =>
   )
 
 const list = Provider.use.list()
+
+const runList = (directory: string) =>
+  Effect.runPromise(
+    Provider.use.list()
+      .pipe(provideInstanceEffect(directory))
+      .pipe(Effect.provide(Layer.mergeAll(providerLayer(), InstanceLayer.layer, CrossSpawnSpawner.defaultLayer))),
+  )
 
 const paid = (providers: Record<string, { models: Record<string, { cost: { input: number } }> }>) => {
   const item = providers[ProviderV2.ID.make("opencode")]
@@ -1791,3 +1798,350 @@ it.effect("opencode loader keeps paid models when auth exists", () =>
     expect(keyedCount).toBeGreaterThan(0)
   }).pipe(provideMultiInstance),
 )
+
+// ── OpenAI-compatible model discovery ────────────────────────────────────────
+
+test("openai-compatible: discovers models from /v1/models", async () => {
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      if (new URL(req.url).pathname === "/v1/models") {
+        return Response.json({
+          object: "list",
+          data: [
+            {
+              id: "llama-3.2-8b",
+              object: "model",
+              name: "Llama 3.2 8B",
+              context_length: 131072,
+              max_output_tokens: 4096,
+            },
+            { id: "phi-4", object: "model" },
+            { id: "bad-limits", object: "model", context_length: -1, max_output_tokens: "-2" },
+          ],
+        })
+      }
+      return new Response("not found", { status: 404 })
+    },
+  })
+  try {
+    const baseURL = `http://localhost:${server.port}/v1`
+    await using tmp = await tmpdir({
+      init: async (dir) => {
+        await Bun.write(
+          path.join(dir, "opencode.json"),
+          JSON.stringify({
+            $schema: "https://opencode.ai/config.json",
+            provider: {
+              "local-llm": {
+                name: "Local LLM",
+                npm: "@ai-sdk/openai-compatible",
+                options: { apiKey: "test", baseURL },
+              },
+            },
+          }),
+        )
+      },
+    })
+    const providers = await runList(tmp.path)
+    const provider = providers[ProviderV2.ID.make("local-llm")]
+    expect(provider).toBeDefined()
+    expect(provider.models["llama-3.2-8b"]).toBeDefined()
+    expect(provider.models["llama-3.2-8b"].name).toBe("Llama 3.2 8B")
+    expect(provider.models["llama-3.2-8b"].limit.context).toBe(131072)
+    expect(provider.models["llama-3.2-8b"].limit.output).toBe(4096)
+    expect(provider.models["phi-4"]).toBeDefined()
+    expect(provider.models["phi-4"].name).toBe("phi-4")
+    expect(provider.models["phi-4"].limit.context).toBe(0)
+    expect(provider.models["phi-4"].limit.output).toBe(0)
+    expect(provider.models["bad-limits"].limit.context).toBe(0)
+    expect(provider.models["bad-limits"].limit.output).toBe(0)
+  } finally {
+    await server.stop()
+  }
+})
+
+test("openai-compatible: discoverModels:true merges discovered models without overriding manual models", async () => {
+  let called = false
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      called = true
+      if (new URL(req.url).pathname === "/v1/models") {
+        return Response.json({
+          object: "list",
+          data: [
+            { id: "my-model", name: "Discovered Name", context_length: 8192 },
+            { id: "new-model", name: "New Model", context_length: 32768 },
+          ],
+        })
+      }
+      return new Response("not found", { status: 404 })
+    },
+  })
+  try {
+    const baseURL = `http://localhost:${server.port}/v1`
+    await using tmp = await tmpdir({
+      init: async (dir) => {
+        await Bun.write(
+          path.join(dir, "opencode.json"),
+          JSON.stringify({
+            $schema: "https://opencode.ai/config.json",
+            provider: {
+              "local-llm": {
+                npm: "@ai-sdk/openai-compatible",
+                discoverModels: true,
+                options: { baseURL },
+                models: {
+                  "my-model": { name: "Manual Name", limit: { context: 4096, output: 1024 } },
+                },
+              },
+            },
+          }),
+        )
+      },
+    })
+    const providers = await runList(tmp.path)
+    const provider = providers[ProviderV2.ID.make("local-llm")]
+    const manual = provider?.models["my-model"]
+    const discovered = provider?.models["new-model"]
+    expect(called).toBe(true)
+    expect(manual?.name).toBe("Manual Name")
+    expect(manual?.limit.context).toBe(4096)
+    expect(discovered?.name).toBe("New Model")
+    expect(discovered?.limit.context).toBe(32768)
+  } finally {
+    await server.stop()
+  }
+})
+
+test("openai-compatible: discoverModels:true fills limits for existing model stubs", async () => {
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      if (new URL(req.url).pathname === "/v1/models") {
+        return Response.json({
+          object: "list",
+          data: [{ id: "qwen3", name: "Qwen 3", context_length: 131072, max_output_tokens: 8192 }],
+        })
+      }
+      return new Response("not found", { status: 404 })
+    },
+  })
+  try {
+    const baseURL = `http://localhost:${server.port}/v1`
+    await using tmp = await tmpdir({
+      init: async (dir) => {
+        await Bun.write(
+          path.join(dir, "opencode.json"),
+          JSON.stringify({
+            $schema: "https://opencode.ai/config.json",
+            provider: {
+              "local-llm": {
+                npm: "@ai-sdk/openai-compatible",
+                discoverModels: true,
+                options: { baseURL },
+                models: {
+                  qwen3: { name: "Qwen Local" },
+                },
+              },
+            },
+          }),
+        )
+      },
+    })
+    const providers = await runList(tmp.path)
+    const model = providers[ProviderV2.ID.make("local-llm")]?.models.qwen3
+    expect(model?.name).toBe("Qwen Local")
+    expect(model?.limit.context).toBe(131072)
+    expect(model?.limit.output).toBe(8192)
+  } finally {
+    await server.stop()
+  }
+})
+
+test("openai-compatible: discoverModels:false disables discovery", async () => {
+  let called = false
+  const server = Bun.serve({
+    port: 0,
+    fetch() {
+      called = true
+      return Response.json({ object: "list", data: [{ id: "model-a" }] })
+    },
+  })
+  try {
+    const baseURL = `http://localhost:${server.port}/v1`
+    await using tmp = await tmpdir({
+      init: async (dir) => {
+        await Bun.write(
+          path.join(dir, "opencode.json"),
+          JSON.stringify({
+            $schema: "https://opencode.ai/config.json",
+            provider: {
+              "local-llm": {
+                npm: "@ai-sdk/openai-compatible",
+                discoverModels: false,
+                options: { baseURL },
+              },
+            },
+          }),
+        )
+      },
+    })
+    await runList(tmp.path)
+    expect(called).toBe(false)
+  } finally {
+    await server.stop()
+  }
+})
+
+test("openai-compatible: discovery silently fails when server unreachable", async () => {
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      await Bun.write(
+        path.join(dir, "opencode.json"),
+        JSON.stringify({
+          $schema: "https://opencode.ai/config.json",
+          provider: {
+            "offline-llm": {
+              npm: "@ai-sdk/openai-compatible",
+              // port 19999 has nothing listening
+              options: { baseURL: "http://127.0.0.1:19999/v1" },
+            },
+          },
+        }),
+      )
+    },
+  })
+  const providers = await runList(tmp.path)
+  expect(providers[ProviderV2.ID.make("offline-llm")]).toBeUndefined()
+})
+
+test("openai-compatible: discovery skipped for non-openai-compatible npm", async () => {
+  let called = false
+  const server = Bun.serve({
+    port: 0,
+    fetch() {
+      called = true
+      return Response.json({ object: "list", data: [{ id: "model-a" }] })
+    },
+  })
+  try {
+    const baseURL = `http://localhost:${server.port}/v1`
+    await using tmp = await tmpdir({
+      init: async (dir) => {
+        await Bun.write(
+          path.join(dir, "opencode.json"),
+          JSON.stringify({
+            $schema: "https://opencode.ai/config.json",
+            provider: {
+              "custom-provider": {
+                npm: "@ai-sdk/anthropic",
+                options: { baseURL, apiKey: "test" },
+                models: { "claude-3": { name: "Claude 3", limit: { context: 200000, output: 4096 } } },
+              },
+            },
+          }),
+        )
+      },
+    })
+    await runList(tmp.path)
+    expect(called).toBe(false)
+  } finally {
+    await server.stop()
+  }
+})
+
+test("openai-compatible: discovery URL is baseURL + /models (no /v1 forced)", async () => {
+  let requestPath = ""
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      requestPath = new URL(req.url).pathname
+      return Response.json({ object: "list", data: [{ id: "model-a" }] })
+    },
+  })
+  try {
+    // baseURL without /v1 — the request should go to /models, not /v1/models
+    const baseURL = `http://localhost:${server.port}`
+    await using tmp = await tmpdir({
+      init: async (dir) => {
+        await Bun.write(
+          path.join(dir, "opencode.json"),
+          JSON.stringify({
+            $schema: "https://opencode.ai/config.json",
+            provider: {
+              "local-llm": { npm: "@ai-sdk/openai-compatible", options: { baseURL } },
+            },
+          }),
+        )
+      },
+    })
+    const providers = await runList(tmp.path)
+    expect(requestPath).toBe("/models")
+    expect(providers[ProviderV2.ID.make("local-llm")]?.models["model-a"]).toBeDefined()
+  } finally {
+    await server.stop()
+  }
+})
+
+test("openai-compatible: discovery handles non-200 response silently", async () => {
+  const server = Bun.serve({
+    port: 0,
+    fetch() {
+      return new Response("Unauthorized", { status: 401 })
+    },
+  })
+  try {
+    const baseURL = `http://localhost:${server.port}/v1`
+    await using tmp = await tmpdir({
+      init: async (dir) => {
+        await Bun.write(
+          path.join(dir, "opencode.json"),
+          JSON.stringify({
+            $schema: "https://opencode.ai/config.json",
+            provider: {
+              "local-llm": { npm: "@ai-sdk/openai-compatible", options: { baseURL } },
+            },
+          }),
+        )
+      },
+    })
+    const providers = await runList(tmp.path)
+    expect(providers[ProviderV2.ID.make("local-llm")]).toBeUndefined()
+  } finally {
+    await server.stop()
+  }
+})
+
+test("openai-compatible: discovery handles missing data field silently", async () => {
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      if (new URL(req.url).pathname.endsWith("/models")) {
+        return Response.json({ object: "list" }) // no data field
+      }
+      return new Response("not found", { status: 404 })
+    },
+  })
+  try {
+    const baseURL = `http://localhost:${server.port}/v1`
+    await using tmp = await tmpdir({
+      init: async (dir) => {
+        await Bun.write(
+          path.join(dir, "opencode.json"),
+          JSON.stringify({
+            $schema: "https://opencode.ai/config.json",
+            provider: {
+              "local-llm": { npm: "@ai-sdk/openai-compatible", options: { baseURL } },
+            },
+          }),
+        )
+      },
+    })
+    const providers = await runList(tmp.path)
+    expect(providers[ProviderV2.ID.make("local-llm")]).toBeUndefined()
+  } finally {
+    await server.stop()
+  }
+})

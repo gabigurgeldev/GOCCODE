@@ -1,13 +1,15 @@
 import {
-  BoxRenderable,
   RGBA,
-  TextareaRenderable,
-  MouseEvent,
-  PasteEvent,
   decodePasteBytes,
+  type BoxRenderable,
+  type MouseEvent,
   type KeyEvent,
+  type PasteEvent,
   type Renderable,
+  type TextareaRenderable,
 } from "@opentui/core"
+/* eslint-disable jsx-a11y/no-static-element-interactions */
+/* oxlint-disable jsx-a11y/no-static-element-interactions */
 import type { CommandContext } from "@opentui/keymap"
 import { createEffect, createMemo, onMount, createSignal, onCleanup, on, Show, Switch, Match } from "solid-js"
 import "opentui-spinner/solid"
@@ -34,6 +36,10 @@ import { usePromptHistory, type PromptInfo } from "../../prompt/history"
 import { computePromptTraits } from "../../prompt/traits"
 import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../../prompt/part"
 import { usePromptStash } from "../../prompt/stash"
+
+function ClickText(props: JSX.IntrinsicElements["text"]) {
+  return <text {...props} />
+}
 import { DialogStash } from "../dialog-stash"
 import { type AutocompleteRef, Autocomplete } from "./autocomplete"
 import { useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
@@ -224,9 +230,16 @@ export function Prompt(props: PromptProps) {
     setDismissedEditorSelectionKey(editorSelectionKey(editorContext()))
     editor.clearSelection()
   }
-  const fileStyleId = syntax().getStyleId("extmark.file")!
-  const agentStyleId = syntax().getStyleId("extmark.agent")!
-  const pasteStyleId = syntax().getStyleId("extmark.paste")!
+  const requireStyleId = (name: string): number => {
+    const styleId = syntax().getStyleId(name)
+    if (styleId === null) {
+      throw new Error(`Missing syntax style id: ${name}`)
+    }
+    return styleId
+  }
+  const fileStyleId = requireStyleId("extmark.file")
+  const agentStyleId = requireStyleId("extmark.agent")
+  const pasteStyleId = requireStyleId("extmark.paste")
   let promptPartTypeId = 0
   const event = useEvent()
 
@@ -267,11 +280,9 @@ export function Prompt(props: PromptProps) {
       last.tokens.input + last.tokens.output + last.tokens.reasoning + last.tokens.cache.read + last.tokens.cache.write
     if (tokens <= 0) return
 
-    const model = sync.data.provider.find((item) => item.id === last.providerID)?.models[last.modelID]
-    const pct = model?.limit.context ? `${Math.round((tokens / model.limit.context) * 100)}%` : undefined
     const cost = session?.cost ?? 0
     return {
-      context: pct ? `${Locale.number(tokens)} (${pct})` : Locale.number(tokens),
+      context: Locale.number(tokens),
       cost: cost > 0 ? money.format(cost) : undefined,
     }
   })
@@ -610,7 +621,7 @@ export function Prompt(props: PromptProps) {
     const saved = stashed
     stashed = undefined
     if (store.prompt.input) return
-    if (saved && saved.prompt.input) {
+    if (saved?.prompt.input) {
       input.setText(saved.prompt.input)
       setStore("prompt", saved.prompt)
       restoreExtmarksFromParts(saved.prompt.parts)
@@ -1565,9 +1576,9 @@ export function Prompt(props: PromptProps) {
 
                       return (
                         <Show when={retry()}>
-                          <box onMouseUp={handleMessageClick}>
-                            <text fg={theme.error}>{retryText()}</text>
-                          </box>
+                          {(() => {
+                            return <ClickText fg={theme.error} onMouseUp={handleMessageClick}>{retryText()}</ClickText>
+                          })()}
                         </Show>
                       )
                     })()}

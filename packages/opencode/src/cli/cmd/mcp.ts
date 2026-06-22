@@ -462,7 +462,7 @@ export const McpAddCommand = effectCmd({
       }),
   handler: Effect.fn("Cli.mcp.add")(function* (args) {
     const maybeCtx = yield* InstanceRef
-    if (!maybeCtx) return yield* Effect.die("InstanceRef not provided")
+    if (!maybeCtx) return yield* Effect.die(new Error("InstanceRef not provided in 'mcp add' — command requires a project instance"))
     const ctx = maybeCtx
     yield* Effect.promise(async () => {
       const command = args["--"] ?? []

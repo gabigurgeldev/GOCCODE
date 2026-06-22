@@ -1,22 +1,29 @@
-import { createMemo, createSignal } from "solid-js"
+import { createMemo, createSignal, onMount } from "solid-js"
 import { useLocal } from "../context/local"
 import { map, pipe, flatMap, entries, filter, sortBy, take } from "remeda"
 import { DialogSelect } from "../ui/dialog-select"
 import { useDialog } from "../ui/dialog"
 import { createDialogProviderOptions, DialogProvider } from "./dialog-provider"
 import { DialogVariant } from "./dialog-variant"
+import { DialogModelCtx } from "./dialog-model-ctx"
 import * as fuzzysort from "fuzzysort"
 import { useConnected } from "./use-connected"
+import { useToast } from "../ui/toast"
 import { useSync } from "../context/sync"
 
 export function DialogModel(props: { providerID?: string }) {
   const local = useLocal()
   const sync = useSync()
   const dialog = useDialog()
+  const toast = useToast()
   const [query, setQuery] = createSignal("")
 
   const connected = useConnected()
   const providers = createDialogProviderOptions()
+
+  onMount(() => {
+    void sync.refreshProviders().catch(() => undefined)
+  })
 
   const showExtra = createMemo(() => connected() && !props.providerID)
 
@@ -168,6 +175,20 @@ export function DialogModel(props: { providerID?: string }) {
           hidden: !connected(),
           onTrigger: (option) => {
             local.model.toggleFavorite(option.value as { providerID: string; modelID: string })
+          },
+        },
+        {
+          command: "model.dialog.ctx",
+          title: "Set context size",
+          disabled: !connected(),
+          onTrigger: (option) => {
+            const { providerID, modelID } = option.value as { providerID: string; modelID: string }
+            const provider = sync.data.provider.find((p) => p.id === providerID)
+            if (!provider?.options?.baseURL) {
+              toast.show({ variant: "warning", message: "Context size is only available for local providers" })
+              return
+            }
+            dialog.replace(() => <DialogModelCtx providerID={providerID} modelID={modelID} />)
           },
         },
       ]}

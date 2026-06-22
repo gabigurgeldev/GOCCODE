@@ -1,6 +1,5 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import os from "os"
-import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import fuzzysort from "fuzzysort"
 import { Config } from "@/config/config"
 import { mapValues, mergeDeep, omit, pickBy, sortBy } from "remeda"
@@ -15,6 +14,15 @@ import { Auth } from "../auth"
 import { Env } from "../env"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { iife } from "@/util/iife"
+import { ThemeState } from "@opencode-ai/core/local/theme-state"
+import { SkeinLoading } from "@/local/skein-loading"
+// fork: control-plane client used to auto-lower ctx on a local "context too large" 413.
+import { createClient as createLocalClient, createConfig as createLocalConfig } from "@/local/llama-skein/gen/client"
+import { LlamaSkeinClient } from "@/local/llama-skein/gen/sdk.gen"
+
+// Tracks baseURL::modelId combos that have already had a loading-theme header sent.
+// The header is only useful on the first request (model cold-start); skip it after.
+const _loadingThemeSent = new Set<string>()
 import { Global } from "@opencode-ai/core/global"
 import path from "path"
 import { pathToFileURL } from "url"
@@ -31,6 +39,10 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { ModelStatus } from "./model-status"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderError } from "./error"
+// fork: legacy logger shim (upstream removed core/util/log in #31310)
+import * as Log from "@opencode-ai/core/util/log"
+
+const log = Log.create({ service: "provider" })
 
 const OPENAI_HEADER_TIMEOUT_DEFAULT = 10_000
 
@@ -82,6 +94,81 @@ function wrapSSE(res: Response, ms: number, ctl: AbortController) {
   })
 }
 
+// fork (skein-duey): llama-skein streams model-load "loading theme" flavor as
+// reasoning_content SSE deltas tagged with a top-level `skein_loading: true`.
+// opencode persisted those as reasoning, ballooning the session DB to GBs and
+// filling the disk. They are pure UI flavor — show live, never store.
+//
+// The Vercel ai-sdk discards unknown TOP-LEVEL fields, so `skein_loading` is only
+// visible on the RAW SSE chunk. We strip those events HERE, before the ai-sdk, so
+// they never enter the reasoning/message/persistence path at all. `onLoading`
+// receives the flavor text for transient live display (which never persists).
+export function stripSkeinLoading(res: Response, onLoading?: (text: string) => void): Response {
+  if (!res.body) return res
+  if (!res.headers.get("content-type")?.includes("text/event-stream")) return res
+
+  const decoder = new TextDecoder()
+  const encoder = new TextEncoder()
+  let buffer = ""
+
+  // Returns the flavor text when `line` is a `data:` event carrying
+  // skein_loading:true, else null (= pass the line through untouched).
+  const loadingText = (line: string): string | null => {
+    const trimmed = line.trimStart()
+    if (!trimmed.startsWith("data:")) return null
+    const payload = trimmed.slice(trimmed.indexOf("data:") + "data:".length).trim()
+    if (payload === "" || payload === "[DONE]") return null
+    if (!payload.includes("skein_loading")) return null // cheap pre-filter before JSON.parse
+    try {
+      const obj = JSON.parse(payload) as {
+        skein_loading?: boolean
+        choices?: Array<{ delta?: { reasoning_content?: string; content?: string } }>
+      }
+      if (obj?.skein_loading !== true) return null
+      const delta = obj.choices?.[0]?.delta
+      const text = delta?.reasoning_content ?? delta?.content ?? ""
+      return typeof text === "string" ? text : ""
+    } catch {
+      return null // unparseable — never drop content we don't understand
+    }
+  }
+
+  const transform = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, ctrl) {
+      buffer += decoder.decode(chunk, { stream: true })
+      let out = ""
+      let nl: number
+      while ((nl = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, nl + 1) // keep the newline for byte-exact passthrough
+        buffer = buffer.slice(nl + 1)
+        const text = loadingText(line)
+        if (text !== null) {
+          if (text && onLoading) onLoading(text)
+          continue // DROP: never reaches the ai-sdk / persistence
+        }
+        out += line
+      }
+      if (out) ctrl.enqueue(encoder.encode(out))
+    },
+    flush(ctrl) {
+      if (!buffer) return
+      const text = loadingText(buffer)
+      if (text !== null) {
+        if (text && onLoading) onLoading(text)
+      } else {
+        ctrl.enqueue(encoder.encode(buffer))
+      }
+      buffer = ""
+    },
+  })
+
+  return new Response(res.body.pipeThrough(transform), {
+    headers: new Headers(res.headers),
+    status: res.status,
+    statusText: res.statusText,
+  })
+}
+
 function timeoutController(ms: number) {
   const ctl = new AbortController()
   const id = setTimeout(() => ctl.abort(new ProviderError.HeaderTimeoutError(ms)), ms)
@@ -100,13 +187,10 @@ function googleVertexAnthropicBaseURL(project: string | undefined, location: str
 
 type BundledSDK = {
   languageModel(modelId: string): LanguageModelV3
-  chat?: (modelId: string) => LanguageModelV3
-  responses?: (modelId: string) => LanguageModelV3
 }
 
 const BUNDLED_PROVIDERS: Record<string, () => Promise<(opts: any) => BundledSDK>> = {
   "@ai-sdk/amazon-bedrock": () => import("@ai-sdk/amazon-bedrock").then((m) => m.createAmazonBedrock),
-  "@ai-sdk/amazon-bedrock/mantle": () => import("@ai-sdk/amazon-bedrock/mantle").then((m) => m.createBedrockMantle),
   "@ai-sdk/anthropic": () => import("@ai-sdk/anthropic").then((m) => m.createAnthropic),
   "@ai-sdk/azure": () => import("@ai-sdk/azure").then((m) => m.createAzure),
   "@ai-sdk/google": () => import("@ai-sdk/google").then((m) => m.createGoogleGenerativeAI),
@@ -133,7 +217,7 @@ const BUNDLED_PROVIDERS: Record<string, () => Promise<(opts: any) => BundledSDK>
   "venice-ai-sdk-provider": () => import("venice-ai-sdk-provider").then((m) => m.createVenice),
 }
 
-type CustomModelLoader = (sdk: any, modelID: string, options?: Record<string, any>, model?: Model) => Promise<any>
+type CustomModelLoader = (sdk: any, modelID: string, options?: Record<string, any>) => Promise<any>
 type CustomVarsLoader = (options: Record<string, any>) => Record<string, string>
 type CustomDiscoverModels = () => Promise<Record<string, Model>>
 type CustomLoader = (provider: Info) => Effect.Effect<{
@@ -146,7 +230,7 @@ type CustomLoader = (provider: Info) => Effect.Effect<{
 
 type CustomDep = {
   auth: (id: string) => Effect.Effect<Auth.Info | undefined>
-  config: () => Effect.Effect<ConfigV1.Info>
+  config: () => Effect.Effect<Config.Info>
   env: () => Effect.Effect<Record<string, string | undefined>>
   get: (key: string) => Effect.Effect<string | undefined>
 }
@@ -157,12 +241,6 @@ function selectAzureLanguageModel(sdk: any, modelID: string, useChat: boolean) {
   if (sdk.messages) return sdk.messages(modelID)
   if (sdk.chat) return sdk.chat(modelID)
   return sdk.languageModel(modelID)
-}
-
-function selectBedrockMantleLanguageModel(sdk: BundledSDK, modelID: string) {
-  if (modelID === "openai.gpt-oss-safeguard-20b" || modelID === "openai.gpt-oss-safeguard-120b")
-    return sdk.chat?.(modelID) ?? sdk.languageModel(modelID)
-  return sdk.responses?.(modelID) ?? sdk.languageModel(modelID)
 }
 
 function custom(dep: CustomDep): Record<string, CustomLoader> {
@@ -294,7 +372,6 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
       const profile = configProfile ?? envProfile
 
       const awsAccessKeyId = env["AWS_ACCESS_KEY_ID"]
-      const configApiKey = providerConfig?.options?.apiKey
 
       // TODO: Using process.env directly because Env.set only updates a process.env shallow copy,
       // until the scope of the Env API is clarified (test only or runtime?)
@@ -314,14 +391,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI || process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI,
       )
 
-      if (
-        !profile &&
-        !awsAccessKeyId &&
-        !awsBearerToken &&
-        !configApiKey &&
-        !awsWebIdentityTokenFile &&
-        !containerCreds
-      )
+      if (!profile && !awsAccessKeyId && !awsBearerToken && !awsWebIdentityTokenFile && !containerCreds)
         return { autoload: false }
 
       const { fromNodeProviderChain } = yield* Effect.promise(() => import("@aws-sdk/credential-providers"))
@@ -332,7 +402,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
 
       // Only use credential chain if no bearer token exists
       // Bearer token takes precedence over credential chain (profiles, access keys, IAM roles, web identity tokens)
-      if (!awsBearerToken && !configApiKey) {
+      if (!awsBearerToken) {
         // Build credential provider options (only pass profile if specified)
         const credentialProviderOptions = profile ? { profile } : {}
 
@@ -348,12 +418,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
       return {
         autoload: true,
         options: providerOptions,
-        vars(options: Record<string, any>) {
-          return { AWS_REGION: options.region ?? defaultRegion }
-        },
-        async getModel(sdk: any, modelID: string, options?: Record<string, any>, model?: Model) {
-          if (model?.api.npm === "@ai-sdk/amazon-bedrock/mantle") return selectBedrockMantleLanguageModel(sdk, modelID)
-
+        async getModel(sdk: any, modelID: string, options?: Record<string, any>) {
           // Skip region prefixing if model already has a cross-region inference profile prefix
           // Models from models.dev may already include prefixes like us., eu., global., etc.
           const crossRegionPrefixes = ["global.", "us.", "eu.", "jp.", "apac.", "au."]
@@ -1010,9 +1075,14 @@ const ProviderCost = Schema.Struct({
 })
 
 const ProviderLimit = Schema.Struct({
+  // For llama-skein local models `context` carries the backend's `max_safe_ctx`
+  // (the prompt budget to trim to), NOT the raw n_ctx — see discoverOpenAICompatibleModels.
   context: Schema.Finite,
   input: optionalOmitUndefined(Schema.Finite),
   output: Schema.Finite,
+  // fork: hard n_ctx (`configured_ctx`) when the value above is a safe budget below it.
+  // Optional + only set for local fit-aware providers; for display ("safe X of N").
+  contextMax: optionalOmitUndefined(Schema.Finite),
 })
 
 export const Model = Schema.Struct({
@@ -1112,14 +1182,30 @@ export type Error = ModelNotFoundError | InitError | NoProvidersError | NoModels
 export interface Interface {
   readonly list: () => Effect.Effect<Record<ProviderV2.ID, Info>>
   readonly getProvider: (providerID: ProviderV2.ID) => Effect.Effect<Info>
-  readonly getModel: (providerID: ProviderV2.ID, modelID: ModelV2.ID) => Effect.Effect<Model, ModelNotFoundError>
+  readonly getModel: (
+    providerID: ProviderV2.ID,
+    modelID: ModelV2.ID,
+  ) => Effect.Effect<Model, ModelNotFoundError>
   readonly getLanguage: (model: Model) => Effect.Effect<LanguageModelV3, ModelNotFoundError>
   readonly closest: (
     providerID: ProviderV2.ID,
     query: string[],
   ) => Effect.Effect<{ providerID: ProviderV2.ID; modelID: string } | undefined>
   readonly getSmallModel: (providerID: ProviderV2.ID) => Effect.Effect<Model | undefined>
-  readonly defaultModel: () => Effect.Effect<{ providerID: ProviderV2.ID; modelID: ModelV2.ID }, DefaultModelError>
+  readonly defaultModel: () => Effect.Effect<
+    { providerID: ProviderV2.ID; modelID: ModelV2.ID },
+    DefaultModelError
+  >
+  /**
+   * fork: update a model's cached context limit after a deliberate ctx-size
+   * change (local providers). Keeps the sidebar's context window in sync
+   * without a full re-discovery.
+   */
+  readonly setModelContextLimit: (
+    providerID: ProviderV2.ID,
+    modelID: ModelV2.ID,
+    context: number,
+  ) => Effect.Effect<boolean>
 }
 
 interface State {
@@ -1253,15 +1339,225 @@ export function fromModelsDevProvider(provider: ModelsDev.Provider): Info {
   }
 }
 
+function openAICompatibleDiscoveryEnabled(provider: NonNullable<Config.Info["provider"]>[string]) {
+  if (provider.npm && provider.npm !== "@ai-sdk/openai-compatible") return false
+  if (!provider.options?.baseURL) return false
+  return provider.discoverModels ?? provider.models === undefined
+}
+
+/**
+ * fork: recover from a local backend rejecting a request because the model's
+ * configured context is too large to load (llama-skein returns HTTP 413 with
+ * `{ error: { type: "context_too_large", max_ctx } }`). Lowers the model's ctx
+ * to the reported safe maximum via the control plane. Returns true if the
+ * caller should retry the request. Never throws.
+ */
+async function adjustLocalContextOnOverflow(baseURL: string, requestBody: string, res: Response): Promise<boolean> {
+  try {
+    const peek = (await res.clone().json()) as { error?: { type?: string; max_ctx?: number } }
+    if (peek?.error?.type !== "context_too_large") return false
+    const maxCtx = Number(peek.error.max_ctx)
+    if (!Number.isFinite(maxCtx) || maxCtx <= 0) return false
+    let modelID: string | undefined
+    try {
+      modelID = JSON.parse(requestBody)?.model
+    } catch {
+      return false
+    }
+    if (!modelID) return false
+    const ctrlBase = baseURL.replace(/\/+$/, "").replace(/\/v1$/, "")
+    const client = new LlamaSkeinClient({ client: createLocalClient(createLocalConfig({ baseUrl: ctrlBase })) })
+    const patch = await client.patchConfigModel({ id: modelID, configModelPatchRequest: { ctx_size: maxCtx } })
+    return !patch.error
+  } catch {
+    return false
+  }
+}
+
+/**
+ * fork: pull each local llama-skein backend's `/api/fit` report so we can size a
+ * model's context window to its `max_safe_ctx` — the prompt budget that already
+ * reserves output + a tokenizer-mismatch margin below the hard n_ctx. Using this
+ * instead of the raw `context_length` is what stops the "context exceeded" 413s
+ * (the model's own /models endpoint reports n_ctx, with no headroom).
+ *
+ * `controlBase` is the control-plane root (baseURL minus the `/v1` suffix). For a
+ * non-llama-skein backend `/api/fit` simply errors → empty map → callers fall
+ * back to the existing context_length behaviour. Never throws.
+ */
+async function fetchLocalModelFit(
+  controlBase: string,
+): Promise<Map<string, { maxSafeCtx: number; configuredCtx?: number }>> {
+  const out = new Map<string, { maxSafeCtx: number; configuredCtx?: number }>()
+  try {
+    const client = new LlamaSkeinClient({ client: createLocalClient(createLocalConfig({ baseUrl: controlBase })) })
+    const res = await client.getFitReport()
+    if (res.error || !res.data?.models) return out
+    for (const fit of res.data.models) {
+      // `max_safe_ctx` is the authoritative prompt ceiling whenever the engine
+      // could compute it (>0) — independent of `fit_level`. fit_level is a
+      // VRAM/placement verdict: "no" means the model won't fully fit VRAM (it
+      // still runs via CPU offload), NOT that the safe ctx is invalid. Honoring
+      // it only when fit_level≠"no" wrongly discarded a real ceiling and let the
+      // 413 through (qwopus-MTP: fit_level "no", max_safe_ctx 70942 < n_ctx
+      // 86016 — exactly the value that prevents the overflow). A genuine
+      // can't-compute yields max_safe_ctx 0, caught below → fall back.
+      const safe = numberFrom(fit.max_safe_ctx)
+      if (!safe) continue
+      out.set(fit.model, { maxSafeCtx: safe, configuredCtx: numberFrom(fit.configured_ctx) })
+    }
+  } catch {
+    // not a llama-skein backend, or unreachable — fall back silently.
+  }
+  return out
+}
+
+function mergeDiscoveredModel(existing: Model | undefined, discovered: Model): Model {
+  if (!existing) return discovered
+  return {
+    ...discovered,
+    ...existing,
+    api: {
+      ...discovered.api,
+      ...existing.api,
+    },
+    limit: {
+      // fork: for openai-compatible/local providers the backend is authoritative
+      // about its *current* context (e.g. after a ctx-size change + reload), so
+      // prefer the freshly-discovered value. `discovered` already falls back to
+      // the existing context when the backend reports nothing, so this never
+      // regresses to 0.
+      context: discovered.limit.context || existing.limit.context,
+      input: existing.limit.input ?? discovered.limit.input,
+      output: existing.limit.output || discovered.limit.output,
+      // fork: prefer the freshly-discovered hard n_ctx; only fall back to the
+      // existing one. Cleared to undefined if neither side knows it.
+      contextMax: discovered.limit.contextMax ?? existing.limit.contextMax,
+    },
+  }
+}
+
+async function discoverOpenAICompatibleModels(input: {
+  providerID: ProviderV2.ID
+  provider: NonNullable<Config.Info["provider"]>[string]
+  existing: Info | undefined
+}): Promise<Record<string, Model>> {
+  const base = String(input.provider.options?.baseURL ?? "").replace(/\/+$/, "")
+  if (!base) return {}
+  const url = `${base}/models`
+  // fork: control-plane root for /api/fit lives one level up from the openai-compatible
+  // `/v1` path. Fetched in parallel; empty for non-llama-skein backends.
+  const controlBase = base.replace(/\/v1$/, "")
+  const fitPromise = fetchLocalModelFit(controlBase)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 2000)
+  const apiKey = typeof input.provider.options?.apiKey === "string" ? input.provider.options.apiKey : undefined
+  return fetch(url, {
+    signal: controller.signal,
+    headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
+  })
+    .then((response) => {
+      if (!response.ok) return null
+      return response.json() as Promise<{ data?: Array<Record<string, unknown>> }>
+    })
+    .then(async (body) => {
+      if (!body) return {}
+      const fitByModel = await fitPromise
+      const discovered: Record<string, Model> = {}
+      for (const item of body.data ?? []) {
+        const rawID = item.id
+        if (typeof rawID !== "string" || !rawID.trim()) continue
+        const modelID = rawID.trim()
+        const existingModel = input.existing?.models[modelID]
+        const name =
+          typeof item.name === "string" && item.name.trim() ? item.name.trim() : (existingModel?.name ?? modelID)
+        // fork: a llama-skein /api/fit `max_safe_ctx` is the authoritative trim
+        // target — prefer it over the model's self-reported raw n_ctx. When fit
+        // is unavailable (non-llama-skein, fit_level "no", unreachable) fall back
+        // to the reported context_length chain so a model is never blocked.
+        const fit = fitByModel.get(modelID)
+        const reportedContext =
+          numberFrom(item.context_length) ?? numberFrom(item.max_context_length) ?? existingModel?.limit.context ?? 0
+        const context = fit?.maxSafeCtx ?? reportedContext
+        const contextMax = fit ? (fit.configuredCtx ?? reportedContext ?? undefined) : undefined
+        const output = numberFrom(item.max_output_tokens) ?? existingModel?.limit.output ?? 0
+        discovered[modelID] = {
+          id: ModelV2.ID.make(modelID),
+          providerID: input.providerID,
+          name,
+          api: {
+            id: existingModel?.api.id ?? modelID,
+            url: input.provider.api ?? existingModel?.api.url ?? "",
+            npm: input.provider.npm ?? existingModel?.api.npm ?? "@ai-sdk/openai-compatible",
+          },
+          status: existingModel?.status ?? "active",
+          headers: existingModel?.headers ?? {},
+          options: existingModel?.options ?? {},
+          cost: existingModel?.cost ?? { input: 0, output: 0, cache: { read: 0, write: 0 } },
+          limit: {
+            context,
+            input: existingModel?.limit.input,
+            output,
+            ...(contextMax ? { contextMax } : {}),
+          },
+          capabilities: {
+            temperature: existingModel?.capabilities.temperature ?? true,
+            reasoning: existingModel?.capabilities.reasoning ?? false,
+            attachment: existingModel?.capabilities.attachment ?? false,
+            toolcall: existingModel?.capabilities.toolcall ?? true,
+            input: existingModel?.capabilities.input ?? {
+              text: true,
+              audio: false,
+              image: false,
+              video: false,
+              pdf: false,
+            },
+            output: existingModel?.capabilities.output ?? {
+              text: true,
+              audio: false,
+              image: false,
+              video: false,
+              pdf: false,
+            },
+            interleaved: existingModel?.capabilities.interleaved ?? false,
+          },
+          family: existingModel?.family ?? "",
+          release_date: existingModel?.release_date ?? "",
+          variants: existingModel?.variants ?? {},
+        }
+      }
+      return discovered
+    })
+    .catch((e: unknown) => {
+      log.warn("openai-compatible model discovery failed", { providerID: input.providerID, url, error: e })
+      return {}
+    })
+    .finally(() => {
+      clearTimeout(timer)
+    })
+}
+
+function numberFrom(input: unknown) {
+  if (typeof input === "number" && Number.isFinite(input) && input >= 0) return input
+  if (typeof input === "string") {
+    const parsed = Number(input)
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed
+  }
+  return undefined
+}
+
+function suggestionModelIDs(provider: Info | undefined, enableExperimentalModels: boolean) {
+  if (!provider) return []
+  return Object.keys(provider.models).filter((id) => {
+    const model = provider.models[id]
+    if (model.status === "deprecated") return false
+    if (model.status === "alpha" && !enableExperimentalModels) return false
+    return true
+  })
+}
+
 function modelSuggestions(provider: Info | undefined, modelID: ModelV2.ID, enableExperimentalModels: boolean) {
-  const available = provider
-    ? Object.keys(provider.models).filter((id) => {
-        const model = provider.models[id]
-        if (model.status === "deprecated") return false
-        if (model.status === "alpha" && !enableExperimentalModels) return false
-        return true
-      })
-    : []
+  const available = suggestionModelIDs(provider, enableExperimentalModels)
   const fuzzy = fuzzysort.go(modelID, available, { limit: 3, threshold: -10000 }).map((m) => m.target)
   if (fuzzy.length) return fuzzy
   const query = modelID
@@ -1543,6 +1839,29 @@ export const layer = Layer.effect(
           mergeProvider(providerID, partial)
         }
 
+        const toDiscover = configProviders.flatMap(([id, provider]) => {
+          const providerID = ProviderV2.ID.make(id)
+          if (!isProviderAllowed(providerID)) return []
+          if (!openAICompatibleDiscoveryEnabled(provider)) return []
+          const target = providers[providerID]
+          if (!target) return []
+          return [{ providerID, provider, target }]
+        })
+        if (toDiscover.length > 0) {
+          const results = yield* Effect.promise(() =>
+            Promise.all(
+              toDiscover.map(({ providerID, provider, target }) =>
+                discoverOpenAICompatibleModels({ providerID, provider, existing: target }),
+              ),
+            ),
+          )
+          toDiscover.forEach(({ target }, i) => {
+            for (const [modelID, model] of Object.entries(results[i])) {
+              target.models[modelID] = mergeDiscoveredModel(target.models[modelID], model)
+            }
+          })
+        }
+
         const gitlab = ProviderV2.ID.make("gitlab")
         if (discoveryLoaders[gitlab] && providers[gitlab] && isProviderAllowed(gitlab)) {
           yield* Effect.promise(async () => {
@@ -1692,6 +2011,30 @@ export const layer = Layer.effect(
         options["fetch"] = async (input: any, init?: BunFetchRequestInit) => {
           const fetchFn = customFetch ?? fetch
           const opts = init ?? {}
+
+          // Inject X-Loading-Theme on the first request per model (cold-start only).
+          // Parse the model ID from the request body to key per baseURL::modelId.
+          if (
+            model.api.npm === "@ai-sdk/openai-compatible" &&
+            typeof options["baseURL"] === "string" &&
+            opts.method === "POST" &&
+            opts.body
+          ) {
+            const loadingTheme = ThemeState.get()
+            if (loadingTheme) {
+              try {
+                const body = JSON.parse(opts.body as string)
+                const modelKey = `${options["baseURL"]}::${body.model}`
+                if (!_loadingThemeSent.has(modelKey)) {
+                  opts.headers = { ...opts.headers, "X-Loading-Theme": loadingTheme }
+                  _loadingThemeSent.add(modelKey)
+                }
+              } catch {
+                // malformed body — skip header silently
+              }
+            }
+          }
+
           const chunkAbortCtl = typeof chunkTimeout === "number" && chunkTimeout > 0 ? new AbortController() : undefined
           const headerTimeoutMs = headerTimeout === false ? undefined : headerTimeout
           const headerTimeoutCtl = typeof headerTimeoutMs === "number" ? timeoutController(headerTimeoutMs) : undefined
@@ -1706,11 +2049,37 @@ export const layer = Layer.effect(
           const combined = signals.length === 0 ? null : signals.length === 1 ? signals[0] : AbortSignal.any(signals)
           if (combined) opts.signal = combined
 
-          const res = await fetchFn(input, {
+          let res = await fetchFn(input, {
             ...opts,
             // @ts-ignore see here: https://github.com/oven-sh/bun/issues/16682
             timeout: false,
           }).finally(() => headerTimeoutCtl?.clear())
+
+          // fork: if a local backend rejected the request because the configured
+          // context is too large to load, lower ctx to the safe max it reported
+          // and retry once — instead of stalling the conversation.
+          if (
+            res.status === 413 &&
+            model.api.npm === "@ai-sdk/openai-compatible" &&
+            typeof options["baseURL"] === "string" &&
+            opts.method === "POST" &&
+            typeof opts.body === "string" &&
+            (await adjustLocalContextOnOverflow(options["baseURL"] as string, opts.body, res))
+          ) {
+            res = await fetchFn(input, {
+              ...opts,
+              // @ts-ignore see here: https://github.com/oven-sh/bun/issues/16682
+              timeout: false,
+            }).finally(() => headerTimeoutCtl?.clear())
+          }
+
+          // fork (skein-duey): for llama-skein local providers, strip the
+          // skein_loading flavor deltas from the raw stream before the ai-sdk so
+          // they are never persisted as reasoning. Surface their text for live
+          // display via the transient loading channel (never stored).
+          if (model.api.npm === "@ai-sdk/openai-compatible") {
+            res = stripSkeinLoading(res, (text) => SkeinLoading.emit(text))
+          }
 
           if (!chunkAbortCtl) return res
           return wrapSSE(res, chunkTimeout, chunkAbortCtl)
@@ -1781,6 +2150,19 @@ export const layer = Layer.effect(
       return info
     })
 
+    const setModelContextLimit = Effect.fn("Provider.setModelContextLimit")(function* (
+      providerID: ProviderV2.ID,
+      modelID: ModelV2.ID,
+      context: number,
+    ) {
+      return yield* InstanceState.use(state, (s) => {
+        const model = s.providers[providerID]?.models[modelID]
+        if (!model || !Number.isFinite(context) || context <= 0) return false
+        model.limit = { ...model.limit, context }
+        return true
+      })
+    })
+
     const getLanguage = Effect.fn("Provider.getLanguage")(function* (model: Model) {
       const s = yield* InstanceState.get(state)
       const envs = yield* env.all()
@@ -1792,15 +2174,10 @@ export const layer = Layer.effect(
         async () => {
           const sdk = await resolveSDK(model, s, envs)
           const language = s.modelLoaders[model.providerID]
-            ? await s.modelLoaders[model.providerID](
-                sdk,
-                model.api.id,
-                {
-                  ...provider.options,
-                  ...model.options,
-                },
-                model,
-              )
+            ? await s.modelLoaders[model.providerID](sdk, model.api.id, {
+                ...provider.options,
+                ...model.options,
+              })
             : sdk.languageModel(model.api.id)
           s.models.set(key, language)
           return language
@@ -1837,19 +2214,6 @@ export const layer = Layer.effect(
       const s = yield* InstanceState.get(state)
       const provider = s.providers[providerID]
       if (!provider) return undefined
-
-      const experimental = yield* plugin.trigger<"experimental.provider.small_model">(
-        "experimental.provider.small_model",
-        { provider: toPublicInfo(provider) },
-        { model: undefined },
-      )
-      if (experimental.model) {
-        return {
-          ...experimental.model,
-          id: ModelV2.ID.make(experimental.model.id),
-          providerID: ProviderV2.ID.make(experimental.model.providerID),
-        }
-      }
 
       const defaultPriority = [
         "claude-haiku-4-5",
@@ -1928,7 +2292,16 @@ export const layer = Layer.effect(
       }
     })
 
-    return Service.of({ list, getProvider, getModel, getLanguage, closest, getSmallModel, defaultModel })
+    return Service.of({
+      list,
+      getProvider,
+      getModel,
+      getLanguage,
+      closest,
+      getSmallModel,
+      defaultModel,
+      setModelContextLimit,
+    })
   }),
 )
 

@@ -78,6 +78,7 @@ import { getScrollAcceleration } from "../../util/scroll"
 import { collapseToolOutput } from "../../util/collapse-tool-output"
 import { usePluginRuntime } from "../../plugin/runtime"
 import { DialogRetryAction } from "../../component/dialog-retry-action"
+import { DialogModelCtx } from "../../component/dialog-model-ctx"
 import { getRevertDiffFiles } from "../../util/revert-diff"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useOpencodeKeymap } from "../../keymap"
 import { PathFormatterProvider, usePathFormatter } from "../../context/path-format"
@@ -118,6 +119,7 @@ const sessionBindingCommands = [
   "session.timeline",
   "session.fork",
   "session.compact",
+  "session.model.ctx",
   "session.unshare",
   "session.undo",
   "session.redo",
@@ -312,7 +314,8 @@ export function Session() {
   })
 
   let lastSwitch: string | undefined = undefined
-  event.on("message.part.updated", (evt) => {
+  event.subscribe((evt) => {
+    if (evt.type !== "message.part.updated") return
     const part = evt.properties.part
     if (part.type !== "tool") return
     if (part.sessionID !== route.sessionID) return
@@ -570,6 +573,36 @@ export function Session() {
           providerID: selectedModel.providerID,
         })
         dialog.clear()
+      },
+    },
+    {
+      title: "Set context size",
+      value: "session.model.ctx",
+      category: "Session",
+      slash: {
+        name: "ctx",
+        aliases: ["context", "context-size"],
+      },
+      run: () => {
+        const selectedModel = local.model.current()
+        if (!selectedModel) {
+          toast.show({
+            variant: "warning",
+            message: "Select a model first",
+            duration: 3000,
+          })
+          return
+        }
+        const provider = sync.data.provider.find((item) => item.id === selectedModel.providerID)
+        if (!provider?.options?.baseURL) {
+          toast.show({
+            variant: "warning",
+            message: "Context size is only available for local providers",
+            duration: 3000,
+          })
+          return
+        }
+        dialog.replace(() => <DialogModelCtx providerID={selectedModel.providerID} modelID={selectedModel.modelID} />)
       },
     },
     {
