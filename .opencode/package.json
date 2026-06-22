@@ -1,5 +1,10 @@
 {
   "dependencies": {
-    "@kilocode/plugin": "7.3.50"
+    "@kilocode/plugin": "7.3.50",
+    "@opencode-ai/plugin": "1.17.8",
+    "caveman": "github:JuliusBrussee/caveman"
+  },
+  "scripts": {
+    "install:caveman": "npm install"
   }
 }

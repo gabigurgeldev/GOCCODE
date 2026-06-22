@@ -1,0 +1,239 @@
+{
+  "defs": {
+    "black": "#050505",
+    "graphite": "#0D0E10",
+    "panel": "#141619",
+    "element": "#1E2126",
+    "element_hover": "#282C33",
+    "silver": "#C9CDD3",
+    "silver_bright": "#F0F3F8",
+    "muted": "#8B919A",
+    "white": "#FFFFFF",
+    "red": "#FF6B7A",
+    "red_dim": "#CC5562",
+    "amber": "#D7B46A",
+    "amber_bright": "#F0D48A",
+    "green": "#A8D9A3",
+    "green_bright": "#C2EDBE",
+    "blue": "#D9E2F2",
+    "blue_dim": "#B0C0D8",
+    "cyan": "#8BD5D5",
+    "magenta": "#D4A0D4",
+    "added": "#BDE5C8",
+    "removed": "#FFB4BF",
+    "context": "#B8BEC8",
+    "compressao_ativa": "#F0D48A",
+    "compressao_indicador": "#D7B46A"
+  },
+  "theme": {
+    "primary": {
+      "dark": "silver_bright",
+      "light": "silver_bright"
+    },
+    "secondary": {
+      "dark": "silver",
+      "light": "silver"
+    },
+    "accent": {
+      "dark": "white",
+      "light": "white"
+    },
+    "error": {
+      "dark": "red",
+      "light": "red"
+    },
+    "warning": {
+      "dark": "amber",
+      "light": "amber"
+    },
+    "success": {
+      "dark": "green",
+      "light": "green"
+    },
+    "info": {
+      "dark": "cyan",
+      "light": "cyan"
+    },
+    "text": {
+      "dark": "white",
+      "light": "white"
+    },
+    "textMuted": {
+      "dark": "muted",
+      "light": "muted"
+    },
+    "selectedListItemText": {
+      "dark": "black",
+      "light": "black"
+    },
+    "background": {
+      "dark": "black",
+      "light": "black"
+    },
+    "backgroundPanel": {
+      "dark": "panel",
+      "light": "panel"
+    },
+    "backgroundElement": {
+      "dark": "element",
+      "light": "element"
+    },
+    "backgroundMenu": {
+      "dark": "graphite",
+      "light": "graphite"
+    },
+    "border": {
+      "dark": "element_hover",
+      "light": "element_hover"
+    },
+    "borderActive": {
+      "dark": "white",
+      "light": "white"
+    },
+    "borderSubtle": {
+      "dark": "element",
+      "light": "element"
+    },
+    "diffAdded": {
+      "dark": "added",
+      "light": "added"
+    },
+    "diffRemoved": {
+      "dark": "removed",
+      "light": "removed"
+    },
+    "diffContext": {
+      "dark": "context",
+      "light": "context"
+    },
+    "diffHunkHeader": {
+      "dark": "silver_bright",
+      "light": "silver_bright"
+    },
+    "diffHighlightAdded": {
+      "dark": "green_bright",
+      "light": "green_bright"
+    },
+    "diffHighlightRemoved": {
+      "dark": "red",
+      "light": "red"
+    },
+    "diffAddedBg": {
+      "dark": "panel",
+      "light": "panel"
+    },
+    "diffRemovedBg": {
+      "dark": "panel",
+      "light": "panel"
+    },
+    "diffContextBg": {
+      "dark": "graphite",
+      "light": "graphite"
+    },
+    "diffLineNumber": {
+      "dark": "muted",
+      "light": "muted"
+    },
+    "diffAddedLineNumberBg": {
+      "dark": "element",
+      "light": "element"
+    },
+    "diffRemovedLineNumberBg": {
+      "dark": "element",
+      "light": "element"
+    },
+    "markdownText": {
+      "dark": "white",
+      "light": "white"
+    },
+    "markdownHeading": {
+      "dark": "silver_bright",
+      "light": "silver_bright"
+    },
+    "markdownLink": {
+      "dark": "cyan",
+      "light": "cyan"
+    },
+    "markdownLinkText": {
+      "dark": "silver_bright",
+      "light": "silver_bright"
+    },
+    "markdownCode": {
+      "dark": "silver",
+      "light": "silver"
+    },
+    "markdownBlockQuote": {
+      "dark": "muted",
+      "light": "muted"
+    },
+    "markdownEmph": {
+      "dark": "silver_bright",
+      "light": "silver_bright"
+    },
+    "markdownStrong": {
+      "dark": "silver_bright",
+      "light": "silver_bright"
+    },
+    "markdownHorizontalRule": {
+      "dark": "element",
+      "light": "element"
+    },
+    "markdownListItem": {
+      "dark": "silver",
+      "light": "silver"
+    },
+    "markdownListEnumeration": {
+      "dark": "silver_bright",
+      "light": "silver_bright"
+    },
+    "markdownImage": {
+      "dark": "cyan",
+      "light": "cyan"
+    },
+    "markdownImageText": {
+      "dark": "muted",
+      "light": "muted"
+    },
+    "markdownCodeBlock": {
+      "dark": "panel",
+      "light": "panel"
+    },
+    "syntaxComment": {
+      "dark": "muted",
+      "light": "muted"
+    },
+    "syntaxKeyword": {
+      "dark": "silver_bright",
+      "light": "silver_bright"
+    },
+    "syntaxFunction": {
+      "dark": "white",
+      "light": "white"
+    },
+    "syntaxVariable": {
+      "dark": "silver",
+      "light": "silver"
+    },
+    "syntaxString": {
+      "dark": "green",
+      "light": "green"
+    },
+    "syntaxNumber": {
+      "dark": "amber",
+      "light": "amber"
+    },
+    "syntaxType": {
+      "dark": "cyan",
+      "light": "cyan"
+    },
+    "syntaxOperator": {
+      "dark": "silver_bright",
+      "light": "silver_bright"
+    },
+    "syntaxPunctuation": {
+      "dark": "muted",
+      "light": "muted"
+    },
+    "thinkingOpacity": 0.72
+  }
+}

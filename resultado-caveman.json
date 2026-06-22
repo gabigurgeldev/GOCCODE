@@ -1,0 +1,26 @@
+{
+  "filosofia": "Caveman (JuliusBrussee/caveman): why use many energy when zero customer do trick?",
+  "janela_desligamento": "01h-06h (5 horas)",
+  "lojas_24h_afetadas": 3,
+  "lojas_diurnas_nao_afetadas": 7,
+  "custo_antes": 11923.2,
+  "custo_depois": 10141.2,
+  "economia_mensal": 1782.0,
+  "economia_anual": 21384.0,
+  "economia_percentual": 14.9,
+  "payback_meses": 0.6,
+  "recursos_criticos_mantidos": [
+    "Freezer horizontal (-18C)",
+    "Camara fria",
+    "Alarme + cameras",
+    "Luz de emergencia"
+  ],
+  "recursos_desligados_madrugada": [
+    "Maquina de casquinha (soft)",
+    "Display expositor inclinado",
+    "Luzes do salao (LED 30m2)",
+    "Letreiro externo",
+    "Som ambiente",
+    "Ar-condicionado (salão)"
+  ]
+}

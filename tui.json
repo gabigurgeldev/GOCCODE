@@ -1,0 +1,10 @@
+{
+  "theme": "goc-code",
+  "plugin": [
+    "./.opencode/plugins/goc-code.tsx"
+  ],
+  "keybinds": {
+    "theme_switch_mode": "none",
+    "theme_mode_lock": "none"
+  }
+}
