@@ -4,7 +4,8 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect } from "bun:test"
 import { tool } from "ai"
-import { Cause, Effect, Exit, Fiber, Layer, Stream } from "effect"
+import { Cause, Effect, Exit, Fiber, Layer } from "effect"
+import * as Stream from "effect/Stream"
 import path from "path"
 import z from "zod"
 import type { Agent } from "../../src/agent/agent"
@@ -22,11 +23,11 @@ import { provideTmpdirInstance, provideTmpdirServer } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 import { raw, reply, TestLLMServer } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
+import { LLMEvent, Usage } from "@opencode-ai/llm"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { SessionEvent } from "@opencode-ai/core/session/event"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
-import { LLMEvent } from "@opencode-ai/llm"
 
 const summary = Layer.succeed(
   SessionSummary.Service,
@@ -235,6 +236,72 @@ const boot = Effect.fn("test.boot")(function* () {
   return { processors, session, provider }
 })
 
+const basicUsage = () => new Usage({ inputTokens: 1, outputTokens: 1, totalTokens: 2 })
+
+function assistantSuccessStream(text: string) {
+  return Stream.make(
+    LLMEvent.stepStart({ index: 0 }),
+    LLMEvent.textStart({ id: "txt-0" }),
+    LLMEvent.textDelta({ id: "txt-0", text }),
+    LLMEvent.textEnd({ id: "txt-0" }),
+    LLMEvent.stepFinish({ index: 0, reason: "stop", usage: basicUsage() }),
+    LLMEvent.finish({ reason: "stop", usage: basicUsage() }),
+  )
+}
+
+function abortStream(...events: LLMEvent[]) {
+  return Stream.fromAsyncIterable(
+    {
+      async *[Symbol.asyncIterator]() {
+        yield* events
+        throw new DOMException("The operation was aborted.", "AbortError")
+      },
+    },
+    (error) => error,
+  )
+}
+
+function delayedFirstEventStream(delayMs: number) {
+  return Stream.fromAsyncIterable(
+    {
+      async *[Symbol.asyncIterator]() {
+        await Bun.sleep(delayMs)
+        yield LLMEvent.stepStart({ index: 0 })
+      },
+    },
+    (error) => error,
+  )
+}
+
+function structuralEmptyAssistantStream() {
+  return Stream.make(
+    LLMEvent.stepStart({ index: 0 }),
+    LLMEvent.stepFinish({ index: 0, reason: "unknown", usage: new Usage({}) }),
+    LLMEvent.finish({ reason: "unknown", usage: new Usage({}) }),
+  )
+}
+
+function llmMock(...streams: Stream.Stream<LLMEvent, unknown>[]) {
+  let calls = 0
+  return {
+    calls: () => calls,
+    layer: Layer.succeed(
+      LLM.Service,
+      LLM.Service.of({
+        stream: () => {
+          calls += 1
+          return streams.shift() ?? Stream.empty
+        },
+      }),
+    ),
+  }
+}
+
+function processorEnv(llmLayer: Layer.Layer<LLM.Service>) {
+  return LayerNode.buildLayer(root, {
+    replacements: [...replacements, LayerNode.replace(LLM.node, llmLayer)],
+  })
+}
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -604,6 +671,410 @@ it.live("session.processor effect tests retry recognized structured json errors"
       }),
     { config: (url) => providerCfg(url) },
   ),
+)
+
+const unexpectedAbortLLM = llmMock(abortStream(LLMEvent.stepStart({ index: 0 })), assistantSuccessStream("after"))
+const unexpectedAbortIt = testEffect(processorEnv(unexpectedAbortLLM.layer))
+
+unexpectedAbortIt.live("session.processor effect tests retry unexpected aborts before assistant output", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "retry abort")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies MessageV2.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "retry abort" }],
+          tools: {},
+        })
+
+        const parts = yield* MessageV2.parts(msg.id)
+
+        expect(value).toBe("continue")
+        expect(unexpectedAbortLLM.calls()).toBe(2)
+        expect(parts.some((part) => part.type === "text" && part.text === "after")).toBe(true)
+        expect(handle.message.error).toBeUndefined()
+      }),
+    { config: cfg },
+  ),
+)
+
+const partialAbortLLM = llmMock(
+  abortStream(
+    LLMEvent.stepStart({ index: 0 }),
+    LLMEvent.textStart({ id: "txt-0" }),
+    LLMEvent.textDelta({ id: "txt-0", text: "partial" }),
+  ),
+  assistantSuccessStream("after"),
+)
+const partialAbortIt = testEffect(processorEnv(partialAbortLLM.layer))
+
+partialAbortIt.live("session.processor effect tests do not retry unexpected aborts after text output", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "partial abort")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies MessageV2.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "partial abort" }],
+          tools: {},
+        })
+
+        const parts = yield* MessageV2.parts(msg.id)
+
+        expect(value).toBe("stop")
+        expect(partialAbortLLM.calls()).toBe(1)
+        expect(parts.some((part) => part.type === "text" && part.text === "partial")).toBe(true)
+        expect(handle.message.error?.name).toBe("UnexpectedProviderAbortError")
+      }),
+    { config: cfg },
+  ),
+)
+
+const postToolTimeoutRetryLLM = llmMock(delayedFirstEventStream(50), assistantSuccessStream("after-timeout"))
+const postToolTimeoutRetryIt = testEffect(processorEnv(postToolTimeoutRetryLLM.layer))
+
+postToolTimeoutRetryIt.live("session.processor effect tests retry stalled post-tool continuation once", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "post-tool")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies MessageV2.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "post-tool" }],
+          tools: {},
+          internal: {
+            postToolContinuation: true,
+            postToolFirstEventTimeoutMs: 10,
+          },
+        })
+
+        const parts = yield* MessageV2.parts(msg.id)
+
+        expect(value).toBe("continue")
+        expect(postToolTimeoutRetryLLM.calls()).toBe(2)
+        expect(parts.some((part) => part.type === "text" && part.text === "after-timeout")).toBe(true)
+      }),
+    { config: cfg },
+  ),
+)
+
+const postToolTimeoutExhaustLLM = llmMock(delayedFirstEventStream(50))
+const postToolTimeoutExhaustIt = testEffect(processorEnv(postToolTimeoutExhaustLLM.layer))
+
+postToolTimeoutExhaustIt.live("session.processor effect tests include retry attempt in post-tool timeout errors", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "post-tool fail")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        yield* session.updatePart({
+          id: PartID.ascending(),
+          messageID: msg.id,
+          sessionID: chat.id,
+          type: "text",
+          text: "started",
+        })
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies MessageV2.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "post-tool fail" }],
+          tools: {},
+          internal: {
+            postToolContinuation: true,
+            postToolFirstEventTimeoutMs: 10,
+          },
+        })
+
+        expect(value).toBe("stop")
+        expect(postToolTimeoutExhaustLLM.calls()).toBe(1)
+        const error = handle.message.error
+        expect(MessageV2.PostToolContinuationTimeoutError.isInstance(error)).toBe(true)
+        if (!MessageV2.PostToolContinuationTimeoutError.isInstance(error)) return
+        expect(error.data.message).toContain("No stream event within 10ms after tool continuation")
+        expect(error.data.message).toContain("retry attempt 0")
+      }),
+    { config: cfg },
+  ),
+)
+
+const emptyAssistantLLM = llmMock(Stream.empty, assistantSuccessStream("after-empty"))
+const emptyAssistantIt = testEffect(processorEnv(emptyAssistantLLM.layer))
+
+emptyAssistantIt.live("session.processor effect tests retry zero-part assistant finalization", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "empty assistant")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies MessageV2.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "empty assistant" }],
+          tools: {},
+        })
+
+        const parts = yield* MessageV2.parts(msg.id)
+
+        expect(value).toBe("continue")
+        expect(emptyAssistantLLM.calls()).toBe(2)
+        expect(parts.some((part) => part.type === "text" && part.text === "after-empty")).toBe(true)
+      }),
+    { config: cfg },
+  ),
+)
+
+const subagentEmptyAssistantLLM = llmMock(Stream.empty, Stream.empty)
+const subagentEmptyAssistantIt = testEffect(processorEnv(subagentEmptyAssistantLLM.layer))
+
+subagentEmptyAssistantIt.live("session.processor effect tests limit child zero-part assistant retries", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        const parentChat = yield* session.create({})
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "empty assistant")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies MessageV2.User,
+          sessionID: chat.id,
+          parentSessionID: parentChat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "empty assistant" }],
+          tools: {},
+        })
+
+        expect(value).toBe("stop")
+        expect(subagentEmptyAssistantLLM.calls()).toBe(2)
+        expect(yield* MessageV2.parts(msg.id)).toHaveLength(0)
+        expect(handle.message.error?.name).toBe("EmptyAssistantResponseError")
+      }),
+    { config: cfg },
+  ),
+)
+
+const structuralEmptyAssistantLLM = llmMock(
+  structuralEmptyAssistantStream(),
+  assistantSuccessStream("after-structural"),
+)
+const structuralEmptyAssistantIt = testEffect(processorEnv(structuralEmptyAssistantLLM.layer))
+
+structuralEmptyAssistantIt.live("session.processor effect tests retry structural-only assistant finalization", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "empty assistant")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies MessageV2.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "empty assistant" }],
+          tools: {},
+        })
+
+        const parts = yield* MessageV2.parts(msg.id)
+
+        expect(value).toBe("continue")
+        expect(structuralEmptyAssistantLLM.calls()).toBe(2)
+        expect(parts.some((part) => part.type === "text" && part.text === "after-structural")).toBe(true)
+      }),
+    { config: cfg },
+  ),
+)
+
+const subagentPostToolTimeoutLLM = llmMock(...Array.from({ length: 11 }, () => delayedFirstEventStream(50)))
+const subagentPostToolTimeoutIt = testEffect(processorEnv(subagentPostToolTimeoutLLM.layer))
+
+subagentPostToolTimeoutIt.live(
+  "session.processor effect tests limit child post-tool continuation timeout retries",
+  () =>
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const { processors, session, provider } = yield* boot()
+
+          const parentChat = yield* session.create({})
+          const chat = yield* session.create({})
+          const parent = yield* user(chat.id, "post-tool child fail")
+          const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+          const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+          const handle = yield* processors.create({
+            assistantMessage: msg,
+            sessionID: chat.id,
+            model: mdl,
+          })
+
+          const value = yield* handle.process({
+            user: {
+              id: parent.id,
+              sessionID: chat.id,
+              role: "user",
+              time: parent.time,
+              agent: parent.agent,
+              model: { providerID: ref.providerID, modelID: ref.modelID },
+            } satisfies MessageV2.User,
+            sessionID: chat.id,
+            parentSessionID: parentChat.id,
+            model: mdl,
+            agent: agent(),
+            system: [],
+            messages: [{ role: "user", content: "post-tool child fail" }],
+            tools: {},
+            internal: {
+              postToolContinuation: true,
+              postToolFirstEventTimeoutMs: 10,
+            },
+          })
+
+          expect(value).toBe("stop")
+          expect(subagentPostToolTimeoutLLM.calls()).toBe(2)
+          expect(handle.message.error?.name).toBe("PostToolContinuationTimeoutError")
+        }),
+      { config: cfg },
+    ),
 )
 
 it.live("session.processor effect tests publish retry status updates", () =>

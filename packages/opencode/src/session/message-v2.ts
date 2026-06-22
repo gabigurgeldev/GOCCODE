@@ -4,16 +4,23 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import {
   APIError,
+  AbortSource,
   AbortedError,
   Assistant,
   AuthError,
   CompactionPart,
   ContextOverflowError,
+  EmptyAssistantResponseError,
   Info,
+  NoResponseDiagnostics,
+  NoResponseError,
   OutputLengthError,
   Part,
+  PostToolContinuationTimeoutError,
+  RequestPhase,
   StructuredOutputError,
   SubtaskPart,
+  UnexpectedProviderAbortError,
   User,
   WithParts,
   type ToolPart,
@@ -50,6 +57,29 @@ interface FetchDecompressionError extends Error {
 
 export const SYNTHETIC_ATTACHMENT_PROMPT = "Attached media from tool result:"
 export { isMedia }
+export {
+  APIError,
+  AbortSource,
+  AbortedError,
+  Assistant,
+  AuthError,
+  CompactionPart,
+  ContextOverflowError,
+  EmptyAssistantResponseError,
+  Info,
+  NoResponseDiagnostics,
+  NoResponseError,
+  OutputLengthError,
+  Part,
+  PostToolContinuationTimeoutError,
+  RequestPhase,
+  StructuredOutputError,
+  SubtaskPart,
+  UnexpectedProviderAbortError,
+  User,
+  WithParts,
+}
+export type { ToolPart }
 
 function truncateToolOutput(text: string, maxChars?: number) {
   if (!maxChars || text.length <= maxChars) return text
@@ -262,7 +292,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
       if (
         msg.info.error &&
         !(
-          AbortedError.isInstance(msg.info.error) &&
+          (AbortedError.isInstance(msg.info.error) || UnexpectedProviderAbortError.isInstance(msg.info.error)) &&
           msg.parts.some((part) => part.type !== "step-start" && part.type !== "reasoning")
         )
       ) {
@@ -616,12 +646,39 @@ export function latest(msgs: WithParts[]) {
 
 export function fromError(
   e: unknown,
-  ctx: { providerID: ProviderV2.ID; aborted?: boolean },
+  ctx: {
+    providerID: ProviderV2.ID
+    aborted?: boolean
+    abortSource?: AbortSource
+    phase?: RequestPhase
+    diagnostics?: NoResponseDiagnostics
+  },
 ): NonNullable<Assistant["error"]> {
   switch (true) {
+    case UnexpectedProviderAbortError.isInstance(e):
+    case PostToolContinuationTimeoutError.isInstance(e):
+    case EmptyAssistantResponseError.isInstance(e):
+    case NoResponseError.isInstance(e):
+      return e instanceof NamedError
+        ? (e.toObject() as NonNullable<Assistant["error"]>)
+        : (e as NonNullable<Assistant["error"]>)
     case e instanceof DOMException && e.name === "AbortError":
-      return new AbortedError(
-        { message: e.message },
+      if (ctx.aborted || ctx.abortSource === "user_cancel" || ctx.abortSource === "session_cancel") {
+        return new AbortedError(
+          { message: e.message, abortSource: ctx.abortSource ?? "user_cancel" },
+          {
+            cause: e,
+          },
+        ).toObject()
+      }
+      return new UnexpectedProviderAbortError(
+        {
+          message: e.message,
+          abortSource: ctx.abortSource ?? "provider_abort",
+          phase: ctx.phase ?? "model_stream",
+          retryable: true,
+          diagnostics: ctx.diagnostics,
+        },
         {
           cause: e,
         },
@@ -651,7 +708,10 @@ export function fromError(
       ).toObject()
     case e instanceof Error && (e as FetchDecompressionError).code === "ZlibError":
       if (ctx.aborted) {
-        return new AbortedError({ message: e.message }, { cause: e }).toObject()
+        return new AbortedError(
+          { message: e.message, abortSource: ctx.abortSource ?? "user_cancel" },
+          { cause: e },
+        ).toObject()
       }
       return new APIError(
         {

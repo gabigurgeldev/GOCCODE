@@ -33,6 +33,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ToolOutput, Usage, type LLMEvent } from "@opencode-ai/llm"
 
 const DOOM_LOOP_THRESHOLD = 3
+export const POST_TOOL_FIRST_EVENT_TIMEOUT_MS = 100_000
 export type Result = "compact" | "stop" | "continue"
 
 export interface Handle {
@@ -87,6 +88,18 @@ interface ProcessorContext extends Input {
 
 type StreamEvent = LLMEvent
 
+type StreamActivity = {
+  requestStartedAt: number
+  firstStreamEventAt: number | undefined
+  lastStreamEventAt: number | undefined
+  firstVisiblePartAt: number | undefined
+  lastVisiblePartAt: number | undefined
+  partCount: number
+  tokenCount: number
+  isPostToolContinuation: boolean
+  retryAttempt: number
+}
+
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionProcessor") {}
 
 export const layer = Layer.effect(
@@ -128,11 +141,43 @@ export const layer = Layer.effect(
       }
       const mirrorAssistant = flags.experimentalEventSystem && !input.assistantMessage.summary
       let aborted = false
+      let retryAttempt = 0
+      let activity: StreamActivity = {
+        requestStartedAt: Date.now(),
+        firstStreamEventAt: undefined,
+        lastStreamEventAt: undefined,
+        firstVisiblePartAt: undefined,
+        lastVisiblePartAt: undefined,
+        partCount: 0,
+        tokenCount: 0,
+        isPostToolContinuation: false,
+        retryAttempt,
+      }
+      let assistantOutputIsEmpty = true
+
+      const diagnostics = (): MessageV2.NoResponseDiagnostics => ({
+        providerID: input.model.providerID,
+        modelID: input.model.id,
+        sessionID: input.sessionID,
+        messageID: input.assistantMessage.id,
+        elapsedMs: Math.max(0, Date.now() - activity.requestStartedAt),
+        isPostToolContinuation: activity.isPostToolContinuation,
+        retryAttempt: activity.retryAttempt,
+        firstStreamEventAt: activity.firstStreamEventAt,
+        lastStreamEventAt: activity.lastStreamEventAt,
+        firstVisiblePartAt: activity.firstVisiblePartAt,
+        lastVisiblePartAt: activity.lastVisiblePartAt,
+        partCount: activity.partCount,
+        tokenCount: activity.tokenCount,
+      })
 
       const parse = (e: unknown) =>
         MessageV2.fromError(e, {
           providerID: input.model.providerID,
           aborted,
+          abortSource: aborted ? "user_cancel" : undefined,
+          phase: activity.isPostToolContinuation ? "post_tool_continuation" : "model_stream",
+          diagnostics: diagnostics(),
         })
 
       const settleToolCall = Effect.fn("SessionProcessor.settleToolCall")(function* (toolCallID: string) {
@@ -368,10 +413,24 @@ export const layer = Layer.effect(
         }
       }
 
+      const toolInput = (value: unknown): Record<string, any> => (isRecord(value) ? value : { value })
+
+      const markVisiblePart = (increment = true) => {
+        const now = Date.now()
+        activity.firstVisiblePartAt ??= now
+        activity.lastVisiblePartAt = now
+        if (increment) activity.partCount++
+        assistantOutputIsEmpty = false
+      }
+
+      const tokenTotal = (tokens: SessionV1.Assistant["tokens"]) =>
+        tokens.total ?? tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write
+
       const handleEvent = Effect.fnUntraced(function* (value: StreamEvent) {
         switch (value.type) {
           case "reasoning-start":
             if (value.id in ctx.reasoningMap) return
+            markVisiblePart()
             // TODO(v2): Temporary dual-write while migrating session messages to v2 events.
             if (mirrorAssistant) {
               yield* events.publish(SessionEvent.Reasoning.Started, {
@@ -397,6 +456,7 @@ export const layer = Layer.effect(
           case "reasoning-delta":
             // Match dev: silently drop orphan deltas (no preceding reasoning-start).
             if (!(value.id in ctx.reasoningMap)) return
+            markVisiblePart(false)
             ctx.reasoningMap[value.id].text += value.text
             if (value.providerMetadata) ctx.reasoningMap[value.id].metadata = value.providerMetadata
             if (mirrorAssistant) {
@@ -428,6 +488,7 @@ export const layer = Layer.effect(
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
+            markVisiblePart()
             yield* ensureToolCall(value)
             return
 
@@ -469,6 +530,7 @@ export const layer = Layer.effect(
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
+            markVisiblePart(false)
             const toolCall = yield* ensureToolCall(value)
             const input = isRecord(value.input) ? value.input : { value: value.input }
             if (!toolCall.call.inputEnded) {
@@ -547,6 +609,7 @@ export const layer = Layer.effect(
           }
 
           case "tool-result": {
+            markVisiblePart(false)
             const toolCall = yield* readToolCall(value.id)
             if (!toolCall && value.result.type === "error") return
             if (value.result.type === "error") {
@@ -606,7 +669,8 @@ export const layer = Layer.effect(
                     }) as const,
                 ) ?? []),
               ]
-              const unsupported = content.find((item) => item.type === "file" && !item.uri.startsWith("data:"))
+              const toolOutput = ToolOutput.make(output.metadata, content)
+              const unsupported = toolOutput.content.find((item) => item.type === "file" && !item.uri.startsWith("data:"))
               if (unsupported?.type === "file") {
                 const error = new Error(
                   `Tool attachment URI "${unsupported.uri}" must be materialized before durable V2 settlement`,
@@ -632,8 +696,8 @@ export const layer = Layer.effect(
                   sessionID: ctx.sessionID,
                   assistantMessageID,
                   callID: value.id,
-                  structured: output.metadata,
-                  content,
+                  structured: isRecord(toolOutput.structured) ? toolOutput.structured : { value: toolOutput.structured },
+                  content: toolOutput.content,
                   result: value.result,
                   provider: {
                     executed: value.providerExecuted === true || toolCall?.part.metadata?.providerExecuted === true,
@@ -647,6 +711,7 @@ export const layer = Layer.effect(
           }
 
           case "tool-error": {
+            markVisiblePart(false)
             const toolCall = yield* readToolCall(value.id)
             // TODO(v2): Temporary dual-write while migrating session messages to v2 events.
             if (mirrorAssistant) {
@@ -674,6 +739,7 @@ export const layer = Layer.effect(
             throw new Error(value.message)
 
           case "step-start":
+            activity.partCount++
             if (!ctx.snapshot) ctx.snapshot = yield* snapshot.track()
             if (!ctx.assistantMessage.summary) {
               // TODO(v2): Temporary dual-write while migrating session messages to v2 events.
@@ -716,6 +782,8 @@ export const layer = Layer.effect(
             ctx.assistantMessage.finish = value.reason
             ctx.assistantMessage.cost += usage.cost
             ctx.assistantMessage.tokens = usage.tokens
+            activity.tokenCount = tokenTotal(usage.tokens)
+            activity.partCount++
             yield* session.updatePart({
               id: PartID.ascending(),
               reason: value.reason,
@@ -757,6 +825,7 @@ export const layer = Layer.effect(
           }
 
           case "text-start":
+            markVisiblePart()
             if (!ctx.assistantMessage.summary) {
               // TODO(v2): Temporary dual-write while migrating session messages to v2 events.
               if (mirrorAssistant) {
@@ -783,6 +852,7 @@ export const layer = Layer.effect(
 
           case "text-delta":
             if (!ctx.currentText) return
+            markVisiblePart(false)
             ctx.currentText.text += value.text
             if (value.providerMetadata) ctx.currentText.metadata = value.providerMetadata
             if (mirrorAssistant) {
@@ -805,6 +875,7 @@ export const layer = Layer.effect(
 
           case "text-end":
             if (!ctx.currentText) return
+            markVisiblePart(false)
             // oxlint-disable-next-line no-self-assign -- reactivity trigger
             ctx.currentText.text = ctx.currentText.text
             ctx.currentText.text = (yield* plugin.trigger(
@@ -922,6 +993,19 @@ export const layer = Layer.effect(
           stack: e instanceof Error ? e.stack : undefined,
         })
         const error = parse(e)
+        if (MessageV2.UnexpectedProviderAbortError.isInstance(error)) {
+          yield* Effect.logWarning("model.abort.unexpected_provider_abort", {
+            ...(error.data.diagnostics ?? diagnostics()),
+            abortSource: error.data.abortSource,
+            phase: error.data.phase,
+          })
+        }
+        if (MessageV2.AbortedError.isInstance(error)) {
+          yield* Effect.logInfo("model.abort.user_cancel", {
+            ...diagnostics(),
+            abortSource: error.data.abortSource ?? "user_cancel",
+          })
+        }
         yield* flushV2Fragments()
         if (SessionV1.ContextOverflowError.isInstance(error)) {
           if ((yield* config.get()).compaction?.auto === false && !ctx.assistantMessage.summary) {
@@ -957,6 +1041,14 @@ export const layer = Layer.effect(
         yield* status.set(ctx.sessionID, { type: "idle" })
       })
 
+      const readAssistantOutputIsEmpty = Effect.fnUntraced(function* () {
+        const parts = yield* MessageV2.parts(ctx.assistantMessage.id).pipe(
+          Effect.provideService(Database.Service, database),
+        )
+        assistantOutputIsEmpty = isEmptyAssistantOutput(parts)
+        return assistantOutputIsEmpty
+      })
+
       const process = Effect.fn("SessionProcessor.process")(function* (streamInput: LLM.StreamInput) {
         yield* Effect.logInfo("process", {
           "session.id": input.sessionID,
@@ -964,20 +1056,92 @@ export const layer = Layer.effect(
         })
         ctx.needsCompaction = false
         ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
-
         return yield* Effect.gen(function* () {
           yield* Effect.gen(function* () {
+            activity = {
+              requestStartedAt: Date.now(),
+              firstStreamEventAt: undefined,
+              lastStreamEventAt: undefined,
+              firstVisiblePartAt: undefined,
+              lastVisiblePartAt: undefined,
+              partCount: 0,
+              tokenCount: 0,
+              isPostToolContinuation: streamInput.internal?.postToolContinuation === true,
+              retryAttempt,
+            }
             ctx.currentText = undefined
             ctx.currentTextID = undefined
             ctx.reasoningMap = {}
             yield* status.set(ctx.sessionID, { type: "busy" })
+            assistantOutputIsEmpty = yield* readAssistantOutputIsEmpty()
             const stream = llm.stream(streamInput)
+            const firstStreamEvent = yield* Deferred.make<void>()
+            const firstEventTimeoutMs =
+              streamInput.internal?.postToolFirstEventTimeoutMs ?? POST_TOOL_FIRST_EVENT_TIMEOUT_MS
 
-            yield* stream.pipe(
-              Stream.tap((event) => handleEvent(event)),
+            const drain = stream.pipe(
+              Stream.tap((event) =>
+                Effect.sync(() => {
+                  const now = Date.now()
+                  activity.firstStreamEventAt ??= now
+                  activity.lastStreamEventAt = now
+                }).pipe(
+                  Effect.andThen(Deferred.succeed(firstStreamEvent, undefined).pipe(Effect.ignore)),
+                  Effect.andThen(handleEvent(event)),
+                ),
+              ),
               Stream.takeUntil(() => ctx.needsCompaction),
               Stream.runDrain,
             )
+
+            const postToolFirstEventTimeout = activity.isPostToolContinuation
+              ? Deferred.await(firstStreamEvent).pipe(
+                  Effect.timeoutOrElse({
+                    duration: firstEventTimeoutMs,
+                    orElse: () =>
+                      Effect.gen(function* () {
+                        yield* Effect.logWarning("model.no_response.post_tool_first_event_timeout", {
+                          ...diagnostics(),
+                          abortSource: "post_tool_first_event_timeout",
+                          phase: "post_tool_continuation",
+                        })
+                        return yield* Effect.fail(
+                          new MessageV2.PostToolContinuationTimeoutError({
+                            message: `No stream event within ${firstEventTimeoutMs}ms after tool continuation (retry attempt ${activity.retryAttempt})`,
+                            abortSource: "post_tool_first_event_timeout",
+                            phase: "post_tool_continuation",
+                            retryable: true,
+                            diagnostics: diagnostics(),
+                          }),
+                        )
+                      }),
+                  }),
+                  Effect.andThen(Effect.never),
+                )
+              : Effect.never
+
+            yield* drain.pipe(Effect.raceFirst(postToolFirstEventTimeout))
+
+            if (ctx.assistantMessage.role === "assistant") {
+              const noParts = yield* readAssistantOutputIsEmpty()
+              const noTokens = activity.tokenCount === 0 && ctx.assistantMessage.tokens.output === 0
+              if (noParts && noTokens) {
+                yield* Effect.logWarning("model.no_response.zero_part_assistant_turn", {
+                  ...diagnostics(),
+                  abortSource: "unknown",
+                  phase: "message_finalization",
+                })
+                return yield* Effect.fail(
+                  new MessageV2.EmptyAssistantResponseError({
+                    message: "Assistant stream ended without content",
+                    abortSource: "unknown",
+                    phase: "message_finalization",
+                    retryable: true,
+                    diagnostics: diagnostics(),
+                  }),
+                )
+              }
+            }
           }).pipe(
             Effect.onInterrupt(() =>
               Effect.gen(function* () {
@@ -995,7 +1159,15 @@ export const layer = Layer.effect(
               SessionRetry.policy({
                 provider: input.model.providerID,
                 parse,
+                context: () => ({
+                  aborted,
+                  empty: assistantOutputIsEmpty,
+                  postToolContinuation: activity.isPostToolContinuation,
+                  subagent: streamInput.parentSessionID !== undefined,
+                }),
                 set: (info) => {
+                  retryAttempt = info.attempt
+                  activity.retryAttempt = info.attempt
                   // TODO(v2): Temporary dual-write while migrating session messages to v2 events.
                   const event = mirrorAssistant
                     ? events.publish(SessionEvent.Retried, {
@@ -1008,18 +1180,28 @@ export const layer = Layer.effect(
                         timestamp: DateTime.makeUnsafe(Date.now()),
                       })
                     : Effect.void
-                  return flushV2Fragments().pipe(
-                    Effect.andThen(event),
-                    Effect.andThen(
-                      status.set(ctx.sessionID, {
-                        type: "retry",
+                  return Effect.gen(function* () {
+                    if (activity.isPostToolContinuation) {
+                      yield* Effect.logWarning("model.no_response.retrying_continuation", {
+                        ...diagnostics(),
+                        abortSource: "post_tool_first_event_timeout",
+                        phase: "post_tool_continuation",
                         attempt: info.attempt,
-                        message: info.message,
-                        action: info.action,
-                        next: info.next,
-                      }),
-                    ),
-                  )
+                      })
+                    }
+                    return yield* flushV2Fragments().pipe(
+                      Effect.andThen(event),
+                      Effect.andThen(
+                        status.set(ctx.sessionID, {
+                          type: "retry",
+                          attempt: info.attempt,
+                          message: info.message,
+                          action: info.action,
+                          next: info.next,
+                        }),
+                      ),
+                    )
+                  })
                 },
               }),
             ),
@@ -1064,6 +1246,20 @@ export const defaultLayer = Layer.suspend(() =>
     Layer.provide(EventV2Bridge.defaultLayer),
   ),
 )
+
+function isEmptyAssistantOutput(parts: MessageV2.Part[]) {
+  if (parts.length === 0) return true
+  if (parts.every((part) => part.type === "step-start")) return true
+  if (!parts.every(isStructuralAssistantPart)) return false
+  return (
+    parts.some((part) => part.type === "step-finish") &&
+    parts.every((part) => part.type !== "step-finish" || part.reason === "unknown")
+  )
+}
+
+function isStructuralAssistantPart(part: MessageV2.Part) {
+  return part.type === "step-start" || part.type === "step-finish"
+}
 
 export const node = LayerNode.make(layer, [
   Session.node,
