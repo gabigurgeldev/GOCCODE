@@ -1,6 +1,6 @@
 import type { ContentBlock, ContentChunk, ResourceLink, Role } from "@agentclientprotocol/sdk"
 import path from "node:path"
-import { pathToFileURL } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 
 export type PromptPart = SessionV1.TextPartInput | SessionV1.FilePartInput
@@ -76,7 +76,11 @@ export function contentBlockToParts(block: ContentBlock): PromptPart[] {
 
     case "resource":
       if ("text" in block.resource) {
-        return [{ type: "text", text: block.resource.text }]
+        // Prefix the selected text with its source location when the editor
+        // (e.g. Zed) supplies a `file://` uri, so the LLM and session replays
+        // can trace the snippet back to its file (and line range). See #32558.
+        const source = fileSourcePrefix(block.resource.uri)
+        return [{ type: "text", text: source ? `${source}\n${block.resource.text}` : block.resource.text }]
       }
       if (block.resource.mimeType) {
         return [
@@ -235,6 +239,21 @@ function partAudience(part: Extract<ReplayPart, { type: "text" }>) {
   const audience: Role[] | undefined = part.synthetic ? ["assistant"] : part.ignored ? ["user"] : undefined
   if (!audience) return {}
   return { annotations: { audience } }
+}
+
+function fileSourcePrefix(uri: string | undefined) {
+  if (!uri || !uri.startsWith("file://")) return undefined
+  try {
+    const hashIndex = uri.indexOf("#")
+    const base = hashIndex === -1 ? uri : uri.slice(0, hashIndex)
+    const fragment = hashIndex === -1 ? "" : uri.slice(hashIndex + 1)
+    const filePath = fileURLToPath(base)
+    // ACP encodes line ranges as a `#L12` or `#L12-15` fragment.
+    const lines = /^L?(\d+(?:-\d+)?)/.exec(fragment)
+    return `[${filePath}${lines ? `:${lines[1]}` : ""}]`
+  } catch {
+    return undefined
+  }
 }
 
 function filenameFromUri(uri: string | undefined) {
