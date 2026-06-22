@@ -21,6 +21,7 @@ export type RunningToolState = {
   readonly status: "running"
   readonly input: ToolInput
   readonly title?: string
+  readonly metadata?: unknown
 }
 
 export type ErrorToolState = {
@@ -33,6 +34,14 @@ export type ErrorToolState = {
 export type ImageAttachment = {
   readonly mimeType: string
   readonly data: string
+}
+
+export type ShellReplay = {
+  readonly terminalId: string
+  readonly command: string
+  readonly cwd?: string
+  readonly output: string
+  readonly exitCode?: number | null
 }
 
 export function toToolKind(toolName: string): ToolKind {
@@ -101,6 +110,9 @@ export function toLocations(toolName: string, input: ToolInput, cwd?: string): T
 }
 
 export function completedToolContent(toolName: string, state: CompletedToolState): ToolCallContent[] {
+  const terminal = terminalContents(state.metadata)
+  if (terminal.length > 0) return terminal
+
   const text =
     toolName.toLocaleLowerCase() === "read" ? (readDisplayText(state.metadata) ?? state.output) : state.output
   const content: ToolCallContent[] = [
@@ -124,6 +136,7 @@ export function completedToolContent(toolName: string, state: CompletedToolState
 export function pendingToolCall(input: {
   readonly toolCallId: string
   readonly toolName: string
+  readonly replay?: ShellReplay
   readonly state: { readonly input: ToolInput; readonly title?: string }
   readonly cwd?: string
 }): ToolCall {
@@ -134,6 +147,16 @@ export function pendingToolCall(input: {
     status: "pending",
     locations: toLocations(input.toolName, input.state.input, input.cwd),
     rawInput: rawInput(input.toolName, input.state.input, input.cwd),
+    ...(input.replay
+      ? {
+          _meta: {
+            terminal_info: {
+              terminal_id: input.replay.terminalId,
+              cwd: input.replay.cwd,
+            },
+          },
+        }
+      : {}),
   }
 }
 
@@ -144,7 +167,8 @@ export function runningToolUpdate(input: {
   readonly output?: string
   readonly cwd?: string
 }): ToolCallUpdate {
-  const content = input.output
+  const terminal = terminalContents(input.state.metadata)
+  const outputContent = input.output
     ? [
         {
           type: "content" as const,
@@ -154,7 +178,8 @@ export function runningToolUpdate(input: {
           },
         },
       ]
-    : undefined
+    : []
+  const content = [...terminal, ...outputContent]
 
   return {
     toolCallId: input.toolCallId,
@@ -163,7 +188,7 @@ export function runningToolUpdate(input: {
     title: toolTitle(input.toolName, input.state.input, input.state.title),
     locations: toLocations(input.toolName, input.state.input, input.cwd),
     rawInput: rawInput(input.toolName, input.state.input, input.cwd),
-    ...(content ? { content } : {}),
+    ...(content.length > 0 ? { content } : {}),
   }
 }
 
@@ -186,9 +211,33 @@ export function duplicateRunningToolUpdate(input: {
 export function completedToolUpdate(input: {
   readonly toolCallId: string
   readonly toolName: string
+  readonly replay?: ShellReplay
   readonly state: CompletedToolState & { readonly title?: string }
   readonly cwd?: string
 }): ToolCallUpdate {
+  if (input.replay) {
+    return {
+      toolCallId: input.toolCallId,
+      status: "completed",
+      kind: toToolKind(input.toolName),
+      title: toolTitle(input.toolName, input.state.input, input.state.title),
+      content: [{ type: "terminal", terminalId: input.replay.terminalId }],
+      locations: toLocations(input.toolName, input.state.input, input.cwd),
+      rawInput: rawInput(input.toolName, input.state.input, input.cwd),
+      rawOutput: completedToolRawOutput(input.state),
+      _meta: {
+        terminal_output: {
+          terminal_id: input.replay.terminalId,
+          data: input.replay.output,
+        },
+        terminal_exit: {
+          terminal_id: input.replay.terminalId,
+          exit_code: input.replay.exitCode ?? undefined,
+        },
+      },
+    }
+  }
+
   return {
     toolCallId: input.toolCallId,
     status: "completed",
@@ -263,6 +312,28 @@ export function shellOutputSnapshot(state: { readonly metadata?: unknown }) {
   return stringValue((state.metadata as Record<string, unknown>).output)
 }
 
+export function shellReplay(input: {
+  readonly sessionId: string
+  readonly messageId: string
+  readonly partId: string
+  readonly toolCallId: string
+  readonly toolName: string
+  readonly cwd?: string
+  readonly state: CompletedToolState
+}): ShellReplay | undefined {
+  if (!isShell(input.toolName)) return undefined
+  if (!input.state.output) return undefined
+  if (input.state.attachments?.length) return undefined
+
+  return {
+    terminalId: terminalReplayId(input),
+    command: stringValue(input.state.input.command) ?? input.toolName,
+    cwd: input.cwd,
+    output: input.state.output,
+    exitCode: exitCode(input.state.metadata),
+  }
+}
+
 // For shell tools, surface the actual command as the title so it stays visible
 // before output lands; non-shell tools keep their model-provided title.
 function toolTitle(toolName: string, input: ToolInput, fallback: string | undefined) {
@@ -309,6 +380,7 @@ export const buildRunningToolUpdate = runningToolUpdate
 export const buildDuplicateRunningToolUpdate = duplicateRunningToolUpdate
 export const buildCompletedToolUpdate = completedToolUpdate
 export const buildErrorToolUpdate = errorToolUpdate
+export const buildShellReplay = shellReplay
 
 function locationFrom(...values: unknown[]): ToolCallLocation[] {
   return Array.from(
@@ -350,6 +422,29 @@ function readDisplayText(metadata: unknown) {
     return info.entries.filter((item): item is string => typeof item === "string").join("\n")
   }
   return undefined
+}
+
+function terminalContents(metadata: unknown): ToolCallContent[] {
+  if (!metadata || typeof metadata !== "object") return []
+  const terminalId = stringValue((metadata as Record<string, unknown>).terminalId)
+  return terminalId ? [{ type: "terminal", terminalId }] : []
+}
+
+function terminalReplayId(input: {
+  readonly sessionId: string
+  readonly messageId: string
+  readonly partId: string
+  readonly toolCallId: string
+}) {
+  return ["opencode", "replay", input.sessionId, input.messageId, input.partId, input.toolCallId]
+    .map((item) => item.replace(/[^a-zA-Z0-9_-]/g, "_"))
+    .join("_")
+}
+
+function exitCode(metadata: unknown) {
+  if (!metadata || typeof metadata !== "object") return undefined
+  const value = (metadata as Record<string, unknown>).exit
+  return typeof value === "number" ? value : undefined
 }
 
 function dataUrlImage(attachment: ToolAttachment) {

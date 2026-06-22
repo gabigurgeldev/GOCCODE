@@ -17,9 +17,12 @@ import {
   errorToolUpdate,
   pendingToolCall,
   runningToolUpdate,
+  shellReplay,
   shellOutputSnapshot,
   completedToolUpdate,
+  type ShellReplay,
 } from "./tool"
+import { ACPTerminal } from "./terminal"
 
 type Connection = Pick<AgentSideConnection, "sessionUpdate"> &
   Partial<Pick<AgentSideConnection, "requestPermission" | "writeTextFile">>
@@ -29,8 +32,15 @@ type GlobalEventEnvelope = {
 type GlobalEventStream = {
   stream: AsyncIterable<GlobalEventEnvelope>
 }
+type ShellStartedEvent = Extract<Event, { type: "session.next.shell.started" }>
+type ShellEndedEvent = Extract<Event, { type: "session.next.shell.ended" }>
 
-export function start(input: { sdk: OpencodeClient; connection: Connection; session: ACPSession.Interface }) {
+export function start(input: {
+  sdk: OpencodeClient
+  connection: Connection
+  session: ACPSession.Interface
+  terminal: ACPTerminal.Interface
+}) {
   const subscription = new Subscription(input)
   subscription.start()
   return subscription
@@ -39,6 +49,7 @@ export function start(input: { sdk: OpencodeClient; connection: Connection; sess
 export class Subscription {
   private readonly abort = new AbortController()
   private readonly shellSnapshots = new Map<string, string>()
+  private readonly shellCommandsByCallID = new Map<string, string>()
   private readonly toolStarts = new Set<string>()
   private readonly permission: ACPPermission.Handler
   private started = false
@@ -48,6 +59,7 @@ export class Subscription {
       sdk: OpencodeClient
       connection: Connection
       session: ACPSession.Interface
+      terminal?: ACPTerminal.Interface
     },
   ) {
     this.permission = new ACPPermission.Handler(input)
@@ -74,6 +86,10 @@ export class Subscription {
         return this.handlePartUpdated(event)
       case "message.part.delta":
         return this.handlePartDelta(event)
+      case "session.next.shell.started":
+        return this.handleShellStarted(event)
+      case "session.next.shell.ended":
+        return this.handleShellEnded(event)
     }
   }
 
@@ -84,7 +100,21 @@ export class Subscription {
     for (const part of message.parts) {
       await this.recordFetchedPart(message.info.sessionID, message, part)
       if (part.type === "tool") {
-        await this.handleToolPart(message.info.sessionID, part, cwd ?? process.cwd())
+        await this.handleToolPart(message.info.sessionID, part, {
+          cwd: cwd ?? process.cwd(),
+          replay:
+            part.state.status === "completed"
+              ? shellReplay({
+                  sessionId: message.info.sessionID,
+                  messageId: part.messageID,
+                  partId: part.id,
+                  toolCallId: part.callID,
+                  toolName: part.tool,
+                  cwd: "path" in message.info ? message.info.path.cwd : undefined,
+                  state: part.state,
+                })
+              : undefined,
+        })
         continue
       }
       await this.replayContentPart(message, part)
@@ -147,7 +177,7 @@ export class Subscription {
       }),
     )
     if (part.type === "tool") {
-      await this.handleToolPart(session.id, part, session.cwd)
+      await this.handleToolPart(session.id, part, { cwd: session.cwd })
     }
   }
 
@@ -232,8 +262,12 @@ export class Subscription {
     )
   }
 
-  private async handleToolPart(sessionId: string, part: ToolPart, cwd: string) {
-    await this.toolStart(sessionId, part, cwd)
+  private async handleToolPart(
+    sessionId: string,
+    part: ToolPart,
+    options: { readonly cwd: string; readonly replay?: ShellReplay },
+  ) {
+    await this.toolStart(sessionId, part, options.cwd, options.replay)
 
     switch (part.state.status) {
       case "pending":
@@ -241,41 +275,128 @@ export class Subscription {
         return
 
       case "running":
-        await this.runningTool(sessionId, part, cwd)
+        await this.runningTool(sessionId, part, options.cwd)
         return
 
       case "completed":
         this.clearTool(part.callID)
-        await this.input.connection.sessionUpdate({
-          sessionId,
-          update: {
-            sessionUpdate: "tool_call_update",
-            ...completedToolUpdate({
-              toolCallId: part.callID,
-              toolName: part.tool,
-              state: part.state,
-              cwd,
-            }),
-          },
-        })
+        try {
+          await this.input.connection.sessionUpdate({
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              ...completedToolUpdate({
+                toolCallId: part.callID,
+                toolName: part.tool,
+                state: part.state,
+                replay: options.replay,
+                cwd: options.cwd,
+              }),
+            },
+          })
+        } finally {
+          await this.terminal.releaseFromMetadata(part.state.metadata)
+        }
         return
 
       case "error":
         this.clearTool(part.callID)
-        await this.input.connection.sessionUpdate({
-          sessionId,
-          update: {
-            sessionUpdate: "tool_call_update",
-            ...errorToolUpdate({
-              toolCallId: part.callID,
-              toolName: part.tool,
-              state: part.state,
-              cwd,
-            }),
-          },
-        })
+        try {
+          await this.input.connection.sessionUpdate({
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              ...errorToolUpdate({
+                toolCallId: part.callID,
+                toolName: part.tool,
+                state: part.state,
+                cwd: options.cwd,
+              }),
+            },
+          })
+        } finally {
+          await this.terminal.releaseFromMetadata(part.state.metadata)
+        }
         return
     }
+  }
+
+  private async handleShellStarted(event: ShellStartedEvent) {
+    const session = await Effect.runPromise(this.input.session.tryGet(event.properties.sessionID))
+    if (!session) return
+
+    this.shellCommandsByCallID.set(event.properties.callID, event.properties.command)
+    await this.toolStart(session.id, {
+      id: event.properties.callID,
+      sessionID: session.id,
+      messageID: event.properties.messageID,
+      type: "tool",
+      callID: event.properties.callID,
+      tool: "bash",
+      state: {
+        status: "running",
+        input: { command: event.properties.command },
+        title: event.properties.command,
+        time: { start: event.properties.timestamp },
+      },
+    }, session.cwd)
+    await this.input.connection.sessionUpdate({
+      sessionId: session.id,
+      update: {
+        sessionUpdate: "tool_call_update",
+          ...runningToolUpdate({
+            toolCallId: event.properties.callID,
+            toolName: "bash",
+          state: {
+            status: "running",
+            input: { command: event.properties.command },
+              title: event.properties.command,
+            },
+            cwd: session.cwd,
+          }),
+      },
+    })
+  }
+
+  private async handleShellEnded(event: ShellEndedEvent) {
+    const session = await Effect.runPromise(this.input.session.tryGet(event.properties.sessionID))
+    if (!session) return
+
+    const command = this.shellCommandsByCallID.get(event.properties.callID) ?? ""
+    if (!this.toolStarts.has(event.properties.callID)) {
+      await this.toolStart(session.id, {
+        id: event.properties.callID,
+        sessionID: session.id,
+        messageID: event.properties.callID,
+        type: "tool",
+        callID: event.properties.callID,
+        tool: "bash",
+        state: {
+          status: "running",
+          input: command ? { command } : {},
+          title: command || "bash",
+          time: { start: event.properties.timestamp },
+        },
+      }, session.cwd)
+    }
+    this.clearTool(event.properties.callID)
+    await this.input.connection.sessionUpdate({
+      sessionId: session.id,
+      update: {
+        sessionUpdate: "tool_call_update",
+          ...completedToolUpdate({
+            toolCallId: event.properties.callID,
+            toolName: "bash",
+          state: {
+            status: "completed",
+            input: command ? { command } : {},
+              output: event.properties.output,
+              title: command || "bash",
+            },
+            cwd: session.cwd,
+          }),
+      },
+    })
   }
 
   private async runningTool(sessionId: string, part: ToolPart, cwd: string) {
@@ -316,7 +437,7 @@ export class Subscription {
     })
   }
 
-  private async toolStart(sessionId: string, part: ToolPart, cwd: string) {
+  private async toolStart(sessionId: string, part: ToolPart, cwd: string, replay?: ShellReplay) {
     if (this.toolStarts.has(part.callID)) return
     this.toolStarts.add(part.callID)
     await this.input.connection.sessionUpdate({
@@ -326,8 +447,12 @@ export class Subscription {
         ...pendingToolCall({
           toolCallId: part.callID,
           toolName: part.tool,
-          state: part.state,
+          state:
+            part.state.status === "pending"
+              ? { input: {}, title: undefined }
+              : { input: part.state.input, title: "title" in part.state ? part.state.title : undefined },
           cwd,
+          replay,
         }),
       },
     })
@@ -336,6 +461,11 @@ export class Subscription {
   private clearTool(toolCallId: string) {
     this.toolStarts.delete(toolCallId)
     this.shellSnapshots.delete(toolCallId)
+    this.shellCommandsByCallID.delete(toolCallId)
+  }
+
+  private get terminal() {
+    return this.input.terminal ?? ACPTerminal.make({})
   }
 }
 

@@ -1,10 +1,14 @@
 import { resolve } from "path"
 import { describe, expect, test } from "bun:test"
 import {
+  completedToolUpdate,
   completedToolContent,
   completedToolRawOutput,
+  errorToolUpdate,
   extractImageAttachments,
   imageContents,
+  runningToolUpdate,
+  shellReplay,
   shellOutputSnapshot,
   toLocations,
   toToolKind,
@@ -213,5 +217,157 @@ describe("acp tool conversion", () => {
     expect(shellOutputSnapshot({ metadata: { output: "line 1\nline 2" } })).toBe("line 1\nline 2")
     expect(shellOutputSnapshot({ metadata: { output: 42 } })).toBeUndefined()
     expect(shellOutputSnapshot({ metadata: undefined })).toBeUndefined()
+  })
+
+  test("embeds ACP terminal content for shell tools with terminal metadata", () => {
+    expect(
+      runningToolUpdate({
+        toolCallId: "call_terminal",
+        toolName: "bash",
+        state: {
+          status: "running",
+          input: { command: "npm test" },
+          metadata: { terminalId: "term_1", output: "" },
+        },
+      }).content,
+    ).toEqual([{ type: "terminal", terminalId: "term_1" }])
+
+    expect(
+      completedToolContent("bash", {
+        status: "completed",
+        input: { command: "npm test" },
+        output: "passed",
+        metadata: { terminalId: "term_1" },
+      }),
+    ).toEqual([{ type: "terminal", terminalId: "term_1" }])
+  })
+
+  test("builds terminal replay metadata for completed shell output", () => {
+    const replay = shellReplay({
+      sessionId: "ses_1",
+      messageId: "msg_1",
+      partId: "part_1",
+      toolCallId: "call_1",
+      toolName: "bash",
+      cwd: "/workspace",
+      state: {
+        status: "completed",
+        input: { command: "printf done" },
+        output: "done",
+        metadata: { exit: 0 },
+      },
+    })
+
+    expect(replay).toEqual({
+      terminalId: "opencode_replay_ses_1_msg_1_part_1_call_1",
+      command: "printf done",
+      cwd: "/workspace",
+      output: "done",
+      exitCode: 0,
+    })
+
+    expect(
+      completedToolUpdate({
+        toolCallId: "call_1",
+        toolName: "bash",
+        state: {
+          status: "completed",
+          input: { command: "printf done" },
+          output: "done",
+          title: "bash",
+          metadata: { exit: 0 },
+        },
+        replay,
+      }),
+    ).toMatchObject({
+      content: [{ type: "terminal", terminalId: "opencode_replay_ses_1_msg_1_part_1_call_1" }],
+      _meta: {
+        terminal_output: {
+          terminal_id: "opencode_replay_ses_1_msg_1_part_1_call_1",
+          data: "done",
+        },
+        terminal_exit: {
+          terminal_id: "opencode_replay_ses_1_msg_1_part_1_call_1",
+          exit_code: 0,
+        },
+      },
+    })
+  })
+
+  test("uses shell command instead of description for execute tool titles", () => {
+    expect(
+      runningToolUpdate({
+        toolCallId: "call_1",
+        toolName: "bash",
+        state: {
+          status: "running",
+          input: {
+            command: "git show --stat",
+            description: "Shows latest commit file statistics",
+          },
+        },
+      }).title,
+    ).toBe("git show --stat")
+
+    expect(
+      completedToolUpdate({
+        toolCallId: "call_2",
+        toolName: "bash",
+        state: {
+          status: "completed",
+          input: {
+            command: "git show --name-only",
+            description: "Shows latest commit changed files",
+          },
+          output: "README.md",
+          title: "Shows latest commit changed files",
+        },
+      }).title,
+    ).toBe("git show --name-only")
+
+    expect(
+      errorToolUpdate({
+        toolCallId: "call_3",
+        toolName: "bash",
+        state: {
+          status: "error",
+          input: {
+            command: "git show --summary",
+            description: "Shows latest commit summary",
+          },
+          error: "failed",
+        },
+      }).title,
+    ).toBe("git show --summary")
+  })
+
+  test("falls back to existing execute tool title when command is missing", () => {
+    expect(
+      runningToolUpdate({
+        toolCallId: "call_1",
+        toolName: "bash",
+        state: {
+          status: "running",
+          input: {
+            description: "Shows latest commit summary",
+          },
+          title: "Shows latest commit summary",
+        },
+      }).title,
+    ).toBe("Shows latest commit summary")
+
+    expect(
+      errorToolUpdate({
+        toolCallId: "call_2",
+        toolName: "bash",
+        state: {
+          status: "error",
+          input: {
+            description: "Shows latest commit summary",
+          },
+          error: "failed",
+        },
+      }).title,
+    ).toBe("bash")
   })
 })
